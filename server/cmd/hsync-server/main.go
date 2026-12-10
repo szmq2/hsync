@@ -1,0 +1,320 @@
+// hsync-server implements the hsync M1 server: device auth, sync-set APIs,
+// chunked upload/download, change log, trash, delete confirmation and WebSocket
+// notifications.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"hsync/server/internal/api"
+	"hsync/server/internal/store"
+)
+
+const version = "0.1.0-m1"
+
+func main() {
+	if len(os.Args) < 2 {
+		usage()
+		os.Exit(2)
+	}
+	switch os.Args[1] {
+	case "serve":
+		runServe(os.Args[2:])
+	case "device":
+		runDevice(os.Args[2:])
+	case "sync-set":
+		runSyncSet(os.Args[2:])
+	case "version", "--version", "-version":
+		fmt.Println(version)
+	default:
+		usage()
+		os.Exit(2)
+	}
+}
+
+func usage() {
+	fmt.Fprintln(os.Stderr, `usage: hsync-server <command> [flags]
+
+commands:
+  serve        start the HTTP/WebSocket server
+  device       manage devices (add, list, revoke)
+  sync-set     manage sync sets (add, list, grant, revoke)
+  version      print the server version`)
+}
+
+func runServe(args []string) {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	addr := fs.String("addr", ":8443", "listen address")
+	certFile := fs.String("cert", "", "TLS certificate file (PEM)")
+	keyFile := fs.String("key", "", "TLS private key file (PEM)")
+	dataDir := fs.String("data", "./data", "data directory")
+	trashDays := fs.Int("trash-retention-days", 30, "trash retention in days (0 = no expiry)")
+	trashMax := fs.Int64("trash-max-bytes", 50<<30, "trash size cap in bytes (0 = unlimited)")
+	uploadExpiryHours := fs.Int("upload-expiry-hours", 24, "upload session lifetime in hours")
+	_ = fs.Parse(args)
+
+	if (*certFile == "") != (*keyFile == "") {
+		log.Fatal("-cert and -key must be set together")
+	}
+	st, err := store.Open(*dataDir, store.Options{
+		Trash:        store.TrashConfig{RetentionDays: *trashDays, MaxBytes: *trashMax},
+		UploadExpiry: time.Duration(*uploadExpiryHours) * time.Hour,
+	})
+	if err != nil {
+		log.Fatalf("open store: %v", err)
+	}
+	defer st.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		_ = st.CleanTrash(ctx)
+		_ = st.CleanupUploads(ctx)
+	}()
+	go maintenanceLoop(ctx, "trash cleanup", time.Hour, st.CleanTrash)
+	go maintenanceLoop(ctx, "upload cleanup", 15*time.Minute, st.CleanupUploads)
+
+	hub := api.NewHub(st)
+	router := api.NewRouter(st, hub, api.Options{
+		Version:          version,
+		DefaultChunkSize: store.DefaultChunkSize,
+		MaxChunkSize:     store.MaxChunkSize,
+		MaxBatchItems:    1000,
+		MaxPathBytes:     1024,
+	})
+
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	errCh := make(chan error, 1)
+	go func() {
+		log.Printf("hsync-server %s listening on %s (data: %s)", version, *addr, st.DataDir())
+		if *certFile != "" {
+			errCh <- srv.ListenAndServeTLS(*certFile, *keyFile)
+			return
+		}
+		log.Print("TLS disabled: -cert/-key not set")
+		errCh <- srv.ListenAndServe()
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	select {
+	case err := <-errCh:
+		if err != nil && err != http.ErrServerClosed {
+			log.Fatalf("serve: %v", err)
+		}
+	case sig := <-stop:
+		log.Printf("received %s, shutting down", sig)
+		cancel()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer shutdownCancel()
+		_ = srv.Shutdown(shutdownCtx)
+	}
+}
+
+func maintenanceLoop(ctx context.Context, name string, interval time.Duration, fn func(context.Context) error) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := fn(ctx); err != nil {
+				log.Printf("%s failed: %v", name, err)
+			}
+		}
+	}
+}
+
+func adminStore(dataDir string) *store.Store {
+	st, err := store.Open(dataDir, store.Options{
+		Trash:        store.TrashConfig{RetentionDays: 30, MaxBytes: 50 << 30},
+		UploadExpiry: 24 * time.Hour,
+	})
+	if err != nil {
+		log.Fatalf("open store: %v", err)
+	}
+	return st
+}
+
+func runDevice(args []string) {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: hsync-server device <add|list|revoke> [flags]")
+		os.Exit(2)
+	}
+	switch args[0] {
+	case "add":
+		fs := flag.NewFlagSet("device add", flag.ExitOnError)
+		dataDir := fs.String("data", "./data", "data directory")
+		name := fs.String("name", "", "device name")
+		_ = fs.Parse(args[1:])
+		if *name == "" {
+			log.Fatal("--name is required")
+		}
+		st := adminStore(*dataDir)
+		defer st.Close()
+		d, token, err := st.CreateDevice(context.Background(), *name)
+		if err != nil {
+			log.Fatalf("create device: %v", err)
+		}
+		fmt.Printf("device_id: %s\nname: %s\ntoken: %s\n", d.ID, d.Name, token)
+		fmt.Println("Token is shown once; store it on the client securely.")
+	case "list":
+		fs := flag.NewFlagSet("device list", flag.ExitOnError)
+		dataDir := fs.String("data", "./data", "data directory")
+		_ = fs.Parse(args[1:])
+		st := adminStore(*dataDir)
+		defer st.Close()
+		devices, err := st.ListDevices(context.Background())
+		if err != nil {
+			log.Fatalf("list devices: %v", err)
+		}
+		for _, d := range devices {
+			state := "active"
+			if d.RevokedAt != nil {
+				state = "revoked"
+			}
+			fmt.Printf("%s\t%s\t%s\n", d.ID, d.Name, state)
+		}
+	case "revoke":
+		fs := flag.NewFlagSet("device revoke", flag.ExitOnError)
+		dataDir := fs.String("data", "./data", "data directory")
+		name := fs.String("name", "", "device name")
+		_ = fs.Parse(args[1:])
+		if *name == "" {
+			log.Fatal("--name is required")
+		}
+		st := adminStore(*dataDir)
+		defer st.Close()
+		if err := st.RevokeDevice(context.Background(), *name); err != nil {
+			log.Fatalf("revoke device: %v", err)
+		}
+		fmt.Printf("revoked %s\n", *name)
+	default:
+		fmt.Fprintln(os.Stderr, "unknown device command")
+		os.Exit(2)
+	}
+}
+
+// stringList collects repeatable flag values and also accepts comma-separated
+// input, e.g. --sync-set docs --sync-set photos or --sync-set docs,photos.
+type stringList []string
+
+func (v *stringList) String() string { return strings.Join(*v, ",") }
+
+func (v *stringList) Set(raw string) error {
+	for _, part := range strings.Split(raw, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			*v = append(*v, p)
+		}
+	}
+	return nil
+}
+
+func runSyncSet(args []string) {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: hsync-server sync-set <add|list|grant|revoke> [flags]")
+		os.Exit(2)
+	}
+	switch args[0] {
+	case "add":
+		fs := flag.NewFlagSet("sync-set add", flag.ExitOnError)
+		dataDir := fs.String("data", "./data", "data directory")
+		id := fs.String("id", "", "sync set id")
+		name := fs.String("name", "", "display name")
+		root := fs.String("root", "", "root path under data/files; empty means the whole data/files tree and is only allowed when no other sync sets exist")
+		mode := fs.String("mode", store.ModeBidirectional, "bidirectional | read_only | upload_only")
+		threshold := fs.Int("delete-threshold", 20, "bulk delete confirmation threshold")
+		_ = fs.Parse(args[1:])
+		if *id == "" {
+			log.Fatal("--id is required")
+		}
+		if *name == "" {
+			log.Fatal("--name is required")
+		}
+		st := adminStore(*dataDir)
+		defer st.Close()
+		ss, err := st.CreateSyncSet(context.Background(), *id, *name, *root, *mode, *threshold)
+		if err != nil {
+			log.Fatalf("create sync set: %v", err)
+		}
+		fmt.Printf("created sync set %s (root=%s, mode=%s)\n", ss.ID, ss.RootPath, ss.Mode)
+	case "list":
+		fs := flag.NewFlagSet("sync-set list", flag.ExitOnError)
+		dataDir := fs.String("data", "./data", "data directory")
+		_ = fs.Parse(args[1:])
+		st := adminStore(*dataDir)
+		defer st.Close()
+		sets, err := st.ListAllSyncSets(context.Background())
+		if err != nil {
+			log.Fatalf("list sync sets: %v", err)
+		}
+		for _, ss := range sets {
+			fmt.Printf("%s\t%s\troot=%s\tmode=%s\tthreshold=%d\n", ss.ID, ss.Name, ss.RootPath, ss.Mode, ss.DeleteConfirmThreshold)
+		}
+	case "grant":
+		fs := flag.NewFlagSet("sync-set grant", flag.ExitOnError)
+		dataDir := fs.String("data", "./data", "data directory")
+		var syncSetIDs stringList
+		fs.Var(&syncSetIDs, "sync-set", "sync set id (repeatable or comma-separated)")
+		deviceName := fs.String("device", "", "device name")
+		localHint := fs.String("local-hint", "", "client local path hint")
+		_ = fs.Parse(args[1:])
+		if len(syncSetIDs) == 0 || *deviceName == "" {
+			log.Fatal("at least one --sync-set and --device are required")
+		}
+		st := adminStore(*dataDir)
+		defer st.Close()
+		d, err := st.GetDeviceByName(context.Background(), *deviceName)
+		if err != nil {
+			log.Fatalf("device: %v", err)
+		}
+		seen := map[string]bool{}
+		for _, syncSetID := range syncSetIDs {
+			if seen[syncSetID] {
+				continue
+			}
+			seen[syncSetID] = true
+			if err := st.GrantSyncSet(context.Background(), syncSetID, d.ID, *localHint); err != nil {
+				log.Fatalf("grant %s: %v", syncSetID, err)
+			}
+			fmt.Printf("granted %s to %s\n", syncSetID, *deviceName)
+		}
+	case "revoke":
+		fs := flag.NewFlagSet("sync-set revoke", flag.ExitOnError)
+		dataDir := fs.String("data", "./data", "data directory")
+		syncSetID := fs.String("sync-set", "", "sync set id")
+		deviceName := fs.String("device", "", "device name")
+		_ = fs.Parse(args[1:])
+		if *syncSetID == "" || *deviceName == "" {
+			log.Fatal("--sync-set and --device are required")
+		}
+		st := adminStore(*dataDir)
+		defer st.Close()
+		d, err := st.GetDeviceByName(context.Background(), *deviceName)
+		if err != nil {
+			log.Fatalf("device: %v", err)
+		}
+		if err := st.RevokeSyncSet(context.Background(), *syncSetID, d.ID); err != nil {
+			log.Fatalf("revoke: %v", err)
+		}
+		fmt.Printf("revoked %s from %s\n", *syncSetID, *deviceName)
+	default:
+		fmt.Fprintln(os.Stderr, "unknown sync-set command")
+		os.Exit(2)
+	}
+}

@@ -1,0 +1,27 @@
+[Unit]
+Description=hsync file sync server
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hsync
+Group=hsync
+StateDirectory=hsync
+ConfigurationDirectory=hsync
+ExecStart=/usr/local/bin/hsync-server serve \
+  --addr 0.0.0.0:8443 \
+  --cert /etc/hsync/tls/cert.pem \
+  --key /etc/hsync/tls/key.pem \
+  --data /var/lib/hsync
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/hsync
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

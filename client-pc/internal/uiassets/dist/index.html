@@ -1,0 +1,244 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>hsync</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app" id="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="logo">h</div>
+        <div>
+          <div class="brand-name">hsync</div>
+          <div class="brand-sub">文件同步</div>
+        </div>
+      </div>
+      <nav class="nav">
+        <button class="nav-item active" data-view="dashboard"><span class="nav-icon dot-icon"></span>概览</button>
+        <button class="nav-item" data-view="conflicts"><span class="nav-icon list-icon"></span>冲突文件<span class="nav-badge hidden" id="conflictBadge">0</span></button>
+        <button class="nav-item" data-view="syncsets"><span class="nav-icon grid-icon"></span>同步集</button>
+        <button class="nav-item" data-view="settings"><span class="nav-icon gear-icon"></span>设置</button>
+      </nav>
+      <div class="sidebar-foot">
+        <div class="side-state"><span class="dot" id="sideDot"></span><span id="sideStatus">未连接</span></div>
+        <div class="ver" id="version"></div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="title-block">
+          <h1 id="pageTitle">同步概览</h1>
+          <p class="sub" id="pageSub">正在读取状态…</p>
+        </div>
+        <div class="actions">
+          <button class="btn" id="btnPause">暂停同步</button>
+          <button class="btn" id="btnRescan">重新扫描</button>
+        </div>
+      </header>
+
+      <div class="banner hidden" id="errorBanner"></div>
+
+      <section class="view" id="view-dashboard">
+        <div class="stat-grid">
+          <div class="card stat">
+            <span class="label">同步状态</span>
+            <strong id="statState">—</strong>
+            <span class="hint" id="statStateHint">等待连接</span>
+          </div>
+          <div class="card stat">
+            <span class="label">已上传</span>
+            <strong id="statUp">0 B</strong>
+            <span class="hint" id="statUpHint">0 个文件</span>
+          </div>
+          <div class="card stat">
+            <span class="label">已下载</span>
+            <strong id="statDown">0 B</strong>
+            <span class="hint" id="statDownHint">0 个文件</span>
+          </div>
+          <div class="card stat">
+            <span class="label">冲突副本</span>
+            <strong id="statConflict">0</strong>
+            <span class="hint">本地改动已保留</span>
+          </div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2>传输进度</h2>
+              <span class="muted" id="transferCount"></span>
+            </div>
+            <div class="list" id="transfers">
+              <div class="empty">当前没有传输任务</div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head">
+              <h2>同步目录</h2>
+            </div>
+            <div class="list" id="syncSets"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>最近活动</h2>
+            <span class="muted">最新在前</span>
+          </div>
+          <div class="activity" id="activities">
+            <div class="empty">暂无活动</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view hidden" id="view-conflicts">
+        <div class="card">
+          <div class="card-head">
+            <h2>冲突文件</h2>
+            <span class="muted">两侧同时修改时，本地版本会保存为冲突副本</span>
+          </div>
+          <div class="list" id="conflicts">
+            <div class="empty">暂无冲突</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view hidden" id="view-syncsets">
+        <div class="card">
+          <div class="card-head">
+            <h2>同步集管理</h2>
+            <button class="btn" id="btnRefreshSets">刷新</button>
+          </div>
+          <p class="muted" style="margin:0 0 14px">添加服务端已授权但尚未配置的同步集，或移除本地配置。移除只停止本地同步，不会删除服务端数据和本地文件。</p>
+          <div class="list" id="managedSets">
+            <div class="empty">加载中…</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="view hidden" id="view-settings">
+        <div class="card">
+          <div class="card-head">
+            <h2>常规</h2>
+            <span class="muted" id="settingsDevice"></span>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">开机自启</div>
+              <div class="setting-desc">登录 Windows 后自动在托盘运行 hsync</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" id="autostartToggle" />
+              <span class="slider"></span>
+            </label>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">手动重新扫描</div>
+              <div class="setting-desc">立即扫描本地目录并与服务器比对</div>
+            </div>
+            <button class="btn" id="btnRescanSettings">立即扫描</button>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">同步集管理</div>
+              <div class="setting-desc">添加已授权目录，或移除本地同步配置</div>
+            </div>
+            <button class="btn" id="btnManageSets">管理同步集</button>
+          </div>
+          <div class="setting-row">
+            <div>
+              <div class="setting-title">配置文件</div>
+              <div class="setting-desc mono" id="configPath">—</div>
+            </div>
+            <button class="btn" id="btnOpenConfig">打开目录</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>忽略规则</h2>
+            <span class="muted">每行一条 glob，相对同步集根目录</span>
+          </div>
+          <div id="settingsSets"></div>
+          <div class="settings-foot">
+            <button class="btn primary" id="btnSaveSettings">保存设置</button>
+            <span class="muted" id="saveHint"></span>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div class="overlay hidden" id="wizard">
+    <div class="wizard-card">
+      <div class="wiz-head">
+        <div class="logo big">h</div>
+        <div>
+          <h2>欢迎使用 hsync</h2>
+          <p class="muted">连接同步服务器，选择要同步到本机的目录</p>
+        </div>
+      </div>
+      <div class="steps">
+        <span class="step active" data-step="1">1 &nbsp;连接服务器</span>
+        <span class="step" data-step="2">2 &nbsp;选择目录</span>
+      </div>
+
+      <div id="wizStep1">
+        <label class="field">
+          <span>服务器地址</span>
+          <input id="wizServer" type="text" spellcheck="false" placeholder="https://hsync.example.ts.net:8443" />
+        </label>
+        <label class="field">
+          <span>Device Token</span>
+          <textarea id="wizToken" rows="3" spellcheck="false" placeholder="粘贴 device token"></textarea>
+        </label>
+        <div class="row-between">
+          <label class="file-btn">
+            <input type="file" id="wizTokenFile" accept=".txt,.token,text/plain" hidden />
+            从文件导入
+          </label>
+          <span class="muted" id="wizImportHint"></span>
+        </div>
+        <div class="form-error hidden" id="wizError"></div>
+        <div class="wiz-foot">
+          <span class="muted">配置保存到 <code id="wizConfigPath">—</code></span>
+          <button class="btn primary" id="btnConnect">测试连接</button>
+        </div>
+      </div>
+
+      <div id="wizStep2" class="hidden">
+        <div class="device-line">
+          <span class="pill accent" id="wizDevice">—</span>
+          <span class="muted" id="wizServerInfo"></span>
+        </div>
+        <p class="muted small">勾选要同步的目录，并为每个目录选择本地位置。</p>
+        <div class="wiz-sets" id="wizSets"></div>
+        <div class="form-error hidden" id="wizError2"></div>
+        <div class="wiz-foot">
+          <button class="btn" id="btnBackWizard">上一步</button>
+          <button class="btn primary" id="btnStart">开始同步</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="overlay hidden" id="confirmModal">
+    <div class="modal-card">
+      <h2 id="confirmTitle">确认操作</h2>
+      <p class="muted" id="confirmText"></p>
+      <div class="modal-actions">
+        <button class="btn" id="confirmCancel">取消</button>
+        <button class="btn danger" id="confirmOk">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast hidden" id="toast"></div>
+  <script src="app.js"></script>
+</body>
+</html>

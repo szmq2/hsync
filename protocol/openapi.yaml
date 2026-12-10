@@ -1,0 +1,1091 @@
+openapi: 3.1.0
+info:
+  title: hsync Sync API
+  version: 1.0.0-m0
+  description: |
+    hsync 协议 v1 的机器可读定义。叙述性说明、同步流程与数据库设计见 `v1.md`。
+
+    除 `/healthz` 外，所有接口都需要 `Authorization: Bearer <device_token>`。
+    时间均为 Unix 毫秒，哈希为小写 SHA-256 十六进制。
+servers:
+  - url: https://hsync.example.ts.net:8443
+    description: Tailscale 内网 Server
+
+security:
+  - bearerAuth: []
+
+tags:
+  - name: system
+  - name: sync-sets
+  - name: uploads
+  - name: entries
+  - name: trash
+  - name: websocket
+
+paths:
+  /healthz:
+    get:
+      tags: [system]
+      summary: 健康检查
+      security: []
+      responses:
+        "200":
+          description: 服务正常
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /api/v1/me:
+    get:
+      tags: [system]
+      summary: 当前设备信息与服务端限制
+      responses:
+        "200":
+          description: 设备信息
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MeResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/sync-sets:
+    get:
+      tags: [sync-sets]
+      summary: 当前设备已授权的同步集
+      responses:
+        "200":
+          description: 同步集列表
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncSetList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/sync-sets/{sync_set_id}:
+    get:
+      tags: [sync-sets]
+      summary: 单个同步集
+      parameters:
+        - $ref: "#/components/parameters/SyncSetId"
+      responses:
+        "200":
+          description: 同步集
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncSet"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/sync-sets/{sync_set_id}/manifest:
+    get:
+      tags: [sync-sets]
+      summary: 全量清单（分页）
+      description: |
+        按 `file_id` 升序返回。`cursor` 为不透明字符串，首次留空，后续回传 `next_cursor`。
+        `snapshot_seq` 为请求开始时的最大 `seq`；客户端完成清单后从该游标拉取增量变更。
+      parameters:
+        - $ref: "#/components/parameters/SyncSetId"
+        - name: cursor
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 500
+        - name: include_deleted
+          in: query
+          schema:
+            type: boolean
+            default: false
+      responses:
+        "200":
+          description: 清单页
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ManifestResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/sync-sets/{sync_set_id}/changes:
+    get:
+      tags: [sync-sets]
+      summary: 增量变更
+      description: "`since_seq` 为排他游标；按 `seq` 升序返回。"
+      parameters:
+        - $ref: "#/components/parameters/SyncSetId"
+        - name: since_seq
+          in: query
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 500
+      responses:
+        "200":
+          description: 变更页
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ChangesResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "410":
+          $ref: "#/components/responses/CursorExpired"
+
+  /api/v1/sync-sets/{sync_set_id}/cursor:
+    post:
+      tags: [sync-sets]
+      summary: 上报已应用的变更游标
+      parameters:
+        - $ref: "#/components/parameters/SyncSetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CursorReport"
+      responses:
+        "204":
+          description: 已记录
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /api/v1/sync-sets/{sync_set_id}/uploads:
+    post:
+      tags: [uploads]
+      summary: 创建上传会话
+      parameters:
+        - $ref: "#/components/parameters/SyncSetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UploadCreateRequest"
+      responses:
+        "201":
+          description: 会话已创建
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadSession"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/TooLarge"
+        "422":
+          $ref: "#/components/responses/Unprocessable"
+
+  /api/v1/sync-sets/{sync_set_id}/files/{file_id}/versions/{version}:
+    get:
+      tags: [sync-sets]
+      summary: 下载文件当前版本内容
+      description: |
+        只提供当前活跃版本。版本不一致返回 409 `version_not_current`；
+        支持单段 Range 与 If-Range 断点续传。
+      parameters:
+        - $ref: "#/components/parameters/SyncSetId"
+        - $ref: "#/components/parameters/FileId"
+        - $ref: "#/components/parameters/Version"
+        - name: Range
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: If-Range
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: If-None-Match
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: 文件内容
+          headers:
+            X-Content-SHA256:
+              schema:
+                type: string
+            X-File-Version:
+              schema:
+                type: integer
+            ETag:
+              schema:
+                type: string
+            Accept-Ranges:
+              schema:
+                type: string
+                const: bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "206":
+          description: 部分内容
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "304":
+          description: 未修改
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/sync-sets/{sync_set_id}/entries/mkdir:
+    post:
+      tags: [entries]
+      summary: 创建目录
+      parameters:
+        - $ref: "#/components/parameters/SyncSetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MkdirRequest"
+      responses:
+        "200":
+          description: 目录条目
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileEnvelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/sync-sets/{sync_set_id}/entries/delete:
+    post:
+      tags: [entries]
+      summary: 删除文件或目录（批量）
+      description: |
+        每个条目独立校验 `base_version`，允许部分成功。
+        受影响文件数超过同步集阈值且 `confirm=false` 时返回 409 `confirmation_required`。
+      parameters:
+        - $ref: "#/components/parameters/SyncSetId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/DeleteRequest"
+      responses:
+        "200":
+          description: 删除结果
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/uploads/{upload_id}:
+    get:
+      tags: [uploads]
+      summary: 查询上传会话
+      parameters:
+        - $ref: "#/components/parameters/UploadId"
+      responses:
+        "200":
+          description: 会话状态
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UploadSession"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      tags: [uploads]
+      summary: 取消上传
+      parameters:
+        - $ref: "#/components/parameters/UploadId"
+      responses:
+        "204":
+          description: 已取消
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/uploads/{upload_id}/parts/{part_index}:
+    put:
+      tags: [uploads]
+      summary: 上传分块
+      description: 按 `(upload_id, part_index)` 幂等；服务端校验 `X-Chunk-SHA256`。
+      parameters:
+        - $ref: "#/components/parameters/UploadId"
+        - $ref: "#/components/parameters/PartIndex"
+        - name: X-Chunk-SHA256
+          in: header
+          required: true
+          schema:
+            type: string
+            pattern: "^[a-f0-9]{64}$"
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "204":
+          description: 分块已保存
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Unprocessable"
+
+  /api/v1/uploads/{upload_id}/complete:
+    post:
+      tags: [uploads]
+      summary: 完成上传
+      description: 校验分块、整文件哈希与版本后落盘；重复调用返回首次结果。
+      parameters:
+        - $ref: "#/components/parameters/UploadId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompleteUploadRequest"
+      responses:
+        "200":
+          description: 完成后的文件条目
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileEnvelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Unprocessable"
+
+  /api/v1/trash:
+    get:
+      tags: [trash]
+      summary: 回收站列表
+      description: 按回收站序号倒序，最新在前。
+      parameters:
+        - name: sync_set_id
+          in: query
+          schema:
+            type: string
+        - name: cursor
+          in: query
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 100
+      responses:
+        "200":
+          description: 回收站条目
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TrashList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/v1/trash/{trash_id}/restore:
+    post:
+      tags: [trash]
+      summary: 恢复回收站条目
+      parameters:
+        - $ref: "#/components/parameters/TrashId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RestoreRequest"
+      responses:
+        "200":
+          description: 恢复后的文件条目
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/FileEnvelope"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /api/v1/trash/{trash_id}:
+    delete:
+      tags: [trash]
+      summary: 永久删除回收站条目
+      parameters:
+        - $ref: "#/components/parameters/TrashId"
+      responses:
+        "204":
+          description: 已永久删除
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /api/v1/ws:
+    get:
+      tags: [websocket]
+      summary: WebSocket 变更通知
+      description: |
+        带 `Authorization: Bearer <token>` 发起 Upgrade。连接后发送：
+
+        ```json
+        {"type":"subscribe","sync_set_ids":["photos"]}
+        ```
+
+        服务端回复 `subscribed`，之后在变更时发送 `notify`：
+
+        ```json
+        {"type":"notify","sync_set_id":"photos","seq":1251}
+        ```
+
+        通知不携带变更详情；客户端收到后调用 `/changes` 从本地游标拉取。
+      responses:
+        "101":
+          description: 协议切换成功
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: 每设备独立 Token，服务端仅保存其 SHA-256。
+
+  parameters:
+    SyncSetId:
+      name: sync_set_id
+      in: path
+      required: true
+      schema:
+        type: string
+        pattern: "^[a-z0-9][a-z0-9_-]{0,63}$"
+    UploadId:
+      name: upload_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    PartIndex:
+      name: part_index
+      in: path
+      required: true
+      schema:
+        type: integer
+        minimum: 0
+    FileId:
+      name: file_id
+      in: path
+      required: true
+      schema:
+        type: integer
+        format: int64
+    Version:
+      name: version
+      in: path
+      required: true
+      schema:
+        type: integer
+        minimum: 1
+    TrashId:
+      name: trash_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+
+  responses:
+    BadRequest:
+      description: 参数错误
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unauthorized:
+      description: Token 缺失、无效或设备已吊销
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Forbidden:
+      description: 无权限或同步集模式不允许
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: 资源不存在
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Conflict:
+      description: 版本、路径、上传会话或删除确认冲突
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    CursorExpired:
+      description: 游标过早，需要全量清单同步
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    TooLarge:
+      description: 超过服务端限制
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Unprocessable:
+      description: 哈希或分块参数校验失败
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    ErrorResponse:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            details:
+              type: object
+              additionalProperties: true
+
+    HealthResponse:
+      type: object
+      required: [status, version, time]
+      properties:
+        status:
+          type: string
+          const: ok
+        version:
+          type: string
+        time:
+          type: integer
+          format: int64
+
+    Device:
+      type: object
+      required: [id, name, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        created_at:
+          type: integer
+          format: int64
+
+    Limits:
+      type: object
+      required: [default_chunk_size, max_chunk_size, max_path_bytes, max_batch_items]
+      properties:
+        default_chunk_size:
+          type: integer
+        max_chunk_size:
+          type: integer
+        max_path_bytes:
+          type: integer
+        max_batch_items:
+          type: integer
+
+    MeResponse:
+      type: object
+      required: [device, server_version, limits]
+      properties:
+        device:
+          $ref: "#/components/schemas/Device"
+        server_version:
+          type: string
+        limits:
+          $ref: "#/components/schemas/Limits"
+
+    SyncSet:
+      type: object
+      required: [id, name, root_path, mode, delete_confirm_threshold, created_at, updated_at]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        root_path:
+          type: string
+        mode:
+          type: string
+          enum: [bidirectional, read_only, upload_only]
+        delete_confirm_threshold:
+          type: integer
+          minimum: 0
+        created_at:
+          type: integer
+          format: int64
+        updated_at:
+          type: integer
+          format: int64
+
+    SyncSetList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/SyncSet"
+
+    FileEntry:
+      type: object
+      required: [file_id, sync_set_id, path, kind, size, version, mtime, deleted]
+      properties:
+        file_id:
+          type: integer
+          format: int64
+        sync_set_id:
+          type: string
+        path:
+          type: string
+        kind:
+          type: string
+          enum: [file, dir]
+        size:
+          type: integer
+          format: int64
+          minimum: 0
+        content_hash:
+          type: [string, "null"]
+          pattern: "^[a-f0-9]{64}$"
+        version:
+          type: integer
+          minimum: 1
+        mtime:
+          type: integer
+          format: int64
+        deleted:
+          type: boolean
+
+    FileEnvelope:
+      type: object
+      required: [file]
+      properties:
+        file:
+          $ref: "#/components/schemas/FileEntry"
+
+    ChangeEntry:
+      type: object
+      required: [seq, file_id, op, path, kind, size, version, mtime, created_at]
+      properties:
+        seq:
+          type: integer
+          format: int64
+        file_id:
+          type: integer
+          format: int64
+        op:
+          type: string
+          enum: [upsert, mkdir, delete, restore]
+        path:
+          type: string
+        kind:
+          type: string
+          enum: [file, dir]
+        size:
+          type: integer
+          format: int64
+        content_hash:
+          type: [string, "null"]
+        version:
+          type: integer
+        mtime:
+          type: integer
+          format: int64
+        device_id:
+          type: [string, "null"]
+          format: uuid
+        created_at:
+          type: integer
+          format: int64
+
+    ChangesResponse:
+      type: object
+      required: [items, next_seq, has_more]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChangeEntry"
+        next_seq:
+          type: integer
+          format: int64
+        has_more:
+          type: boolean
+
+    ManifestResponse:
+      type: object
+      required: [items, next_cursor, snapshot_seq]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/FileEntry"
+        next_cursor:
+          type: [string, "null"]
+        snapshot_seq:
+          type: integer
+          format: int64
+
+    CursorReport:
+      type: object
+      required: [last_seq]
+      properties:
+        last_seq:
+          type: integer
+          format: int64
+          minimum: 0
+
+    UploadCreateRequest:
+      type: object
+      required: [upload_id, path, base_version, size, mtime, chunk_size, content_hash]
+      properties:
+        upload_id:
+          type: string
+          format: uuid
+        path:
+          type: string
+        base_version:
+          type: integer
+          minimum: 0
+        size:
+          type: integer
+          format: int64
+          minimum: 0
+        mtime:
+          type: integer
+          format: int64
+        chunk_size:
+          type: integer
+          minimum: 1
+        content_hash:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+
+    UploadSession:
+      type: object
+      required: [upload_id, path, status, chunk_size, size, received_parts, expires_at]
+      properties:
+        upload_id:
+          type: string
+          format: uuid
+        path:
+          type: string
+        status:
+          type: string
+          enum: [open, completed, aborted, expired]
+        chunk_size:
+          type: integer
+        size:
+          type: integer
+          format: int64
+        received_parts:
+          type: array
+          items:
+            type: integer
+        expires_at:
+          type: integer
+          format: int64
+        file:
+          oneOf:
+            - $ref: "#/components/schemas/FileEntry"
+            - type: "null"
+
+    CompleteUploadRequest:
+      type: object
+      properties:
+        content_hash:
+          type: string
+          pattern: "^[a-f0-9]{64}$"
+
+    MkdirRequest:
+      type: object
+      required: [path]
+      properties:
+        path:
+          type: string
+        base_version:
+          type: integer
+          minimum: 0
+          default: 0
+
+    DeleteItem:
+      type: object
+      required: [file_id, base_version]
+      properties:
+        file_id:
+          type: integer
+          format: int64
+        base_version:
+          type: integer
+          minimum: 0
+
+    DeleteRequest:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 1000
+          items:
+            $ref: "#/components/schemas/DeleteItem"
+        recursive:
+          type: boolean
+          default: false
+        confirm:
+          type: boolean
+          default: false
+
+    DeleteError:
+      type: object
+      required: [file_id, code, message]
+      properties:
+        file_id:
+          type: integer
+          format: int64
+        code:
+          type: string
+        message:
+          type: string
+        current:
+          oneOf:
+            - $ref: "#/components/schemas/FileEntry"
+            - type: "null"
+
+    DeleteResponse:
+      type: object
+      required: [deleted_files, deleted_dirs, last_seq, errors]
+      properties:
+        deleted_files:
+          type: integer
+        deleted_dirs:
+          type: integer
+        last_seq:
+          type: integer
+          format: int64
+        errors:
+          type: array
+          items:
+            $ref: "#/components/schemas/DeleteError"
+
+    TrashEntry:
+      type: object
+      required:
+        - id
+        - cursor
+        - sync_set_id
+        - original_path
+        - version
+        - size
+        - reason
+        - created_at
+        - expires_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        cursor:
+          type: string
+        sync_set_id:
+          type: string
+        original_path:
+          type: string
+        version:
+          type: integer
+        size:
+          type: integer
+          format: int64
+        content_hash:
+          type: [string, "null"]
+        reason:
+          type: string
+          enum: [overwrite, delete]
+        device_id:
+          type: [string, "null"]
+          format: uuid
+        created_at:
+          type: integer
+          format: int64
+        expires_at:
+          type: integer
+          format: int64
+        restored_at:
+          type: [integer, "null"]
+          format: int64
+
+    TrashList:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/TrashEntry"
+        next_cursor:
+          type: [string, "null"]
+
+    RestoreRequest:
+      type: object
+      properties:
+        path:
+          type: string
+
+    WsClientMessage:
+      oneOf:
+        - type: object
+          required: [type, sync_set_ids]
+          properties:
+            type:
+              type: string
+              const: subscribe
+            sync_set_ids:
+              type: array
+              items:
+                type: string
+        - type: object
+          required: [type]
+          properties:
+            type:
+              type: string
+              const: pong
+
+    WsServerMessage:
+      oneOf:
+        - type: object
+          required: [type, sync_set_ids]
+          properties:
+            type:
+              type: string
+              const: subscribed
+            sync_set_ids:
+              type: array
+              items:
+                type: string
+        - type: object
+          required: [type, sync_set_id, seq]
+          properties:
+            type:
+              type: string
+              const: notify
+            sync_set_id:
+              type: string
+            seq:
+              type: integer
+              format: int64
+        - type: object
+          required: [type]
+          properties:
+            type:
+              type: string
+              const: ping
+        - type: object
+          required: [type, code, message]
+          properties:
+            type:
+              type: string
+              const: error
+            code:
+              type: string
+            message:
+              type: string

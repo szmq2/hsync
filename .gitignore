@@ -1,0 +1,38 @@
+# Go build output
+/server/hsync-server
+/server/hsync-server.exe
+/server/bin/
+/client-pc/hsync
+/client-pc/hsync.exe
+hsync-server.exe
+*.test
+*.out
+
+# Android / Gradle
+/client-android/.gradle/
+/client-android/build/
+/client-android/app/build/
+/client-android/local.properties
+/client-android/captures/
+.idea/
+*.iml
+
+# Runtime data and secrets
+/data/
+data/
+*.db
+*.db-wal
+*.db-shm
+*.pem
+*.key
+token
+token.txt
+server.toml
+client.toml
+
+# IDE / agent metadata
+.trae/
+
+# OS
+.DS_Store
+Thumbs.db
