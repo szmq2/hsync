@@ -5,9 +5,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -51,19 +53,54 @@ commands:
   version      print the server version`)
 }
 
+// validateListen rejects plaintext listeners on non-loopback addresses.
+func validateListen(addr, cert, key string) error {
+	if (cert == "") != (key == "") {
+		return errors.New("--tls-cert and --tls-key must be set together")
+	}
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid -addr %q: %w", addr, err)
+	}
+	if cert != "" {
+		return nil
+	}
+	if !isLoopbackListenHost(host) {
+		return fmt.Errorf("refusing to listen on non-loopback address %q without TLS; set --tls-cert and --tls-key", addr)
+	}
+	return nil
+}
+
+func isLoopbackListenHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
 func runServe(args []string) {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	addr := fs.String("addr", ":8443", "listen address")
-	certFile := fs.String("cert", "", "TLS certificate file (PEM)")
-	keyFile := fs.String("key", "", "TLS private key file (PEM)")
+	addr := fs.String("addr", "127.0.0.1:8443", "listen address (non-loopback requires TLS)")
+	tlsCert := fs.String("tls-cert", "", "TLS certificate file (PEM)")
+	tlsKey := fs.String("tls-key", "", "TLS private key file (PEM)")
+	certAlias := fs.String("cert", "", "deprecated alias for -tls-cert")
+	keyAlias := fs.String("key", "", "deprecated alias for -tls-key")
 	dataDir := fs.String("data", "./data", "data directory")
 	trashDays := fs.Int("trash-retention-days", 30, "trash retention in days (0 = no expiry)")
 	trashMax := fs.Int64("trash-max-bytes", 50<<30, "trash size cap in bytes (0 = unlimited)")
 	uploadExpiryHours := fs.Int("upload-expiry-hours", 24, "upload session lifetime in hours")
 	_ = fs.Parse(args)
 
-	if (*certFile == "") != (*keyFile == "") {
-		log.Fatal("-cert and -key must be set together")
+	certFile, keyFile := *tlsCert, *tlsKey
+	if certFile == "" {
+		certFile = *certAlias
+	}
+	if keyFile == "" {
+		keyFile = *keyAlias
+	}
+	if err := validateListen(*addr, certFile, keyFile); err != nil {
+		log.Fatal(err)
 	}
 	st, err := store.Open(*dataDir, store.Options{
 		Trash:        store.TrashConfig{RetentionDays: *trashDays, MaxBytes: *trashMax},
@@ -101,11 +138,12 @@ func runServe(args []string) {
 	errCh := make(chan error, 1)
 	go func() {
 		log.Printf("hsync-server %s listening on %s (data: %s)", version, *addr, st.DataDir())
-		if *certFile != "" {
-			errCh <- srv.ListenAndServeTLS(*certFile, *keyFile)
+		if certFile != "" {
+			log.Print("TLS enabled")
+			errCh <- srv.ListenAndServeTLS(certFile, keyFile)
 			return
 		}
-		log.Print("TLS disabled: -cert/-key not set")
+		log.Print("TLS disabled: loopback listener only")
 		errCh <- srv.ListenAndServe()
 	}()
 

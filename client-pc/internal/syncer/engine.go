@@ -47,7 +47,10 @@ func New(ctx context.Context, cfg *config.Config, logger *log.Logger) (*Engine, 
 	if err != nil {
 		return nil, err
 	}
-	client := api.New(cfg.Device.ServerURL, token)
+	client, err := api.New(cfg.Device.ServerURL, token)
+	if err != nil {
+		return nil, err
+	}
 	me, err := client.Me(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("GET /me: %w", err)
@@ -206,6 +209,7 @@ type Syncer struct {
 	wake    chan struct{}
 	mu      sync.Mutex
 	watcher *dirWatcher
+	root    *os.Root
 }
 
 // Mode returns the server-defined mode.
@@ -257,6 +261,17 @@ func (s *Syncer) syncOnce(ctx context.Context) {
 	if ctx.Err() != nil || s.eng.Paused() {
 		return
 	}
+	root, err := os.OpenRoot(s.cfg.LocalRoot)
+	if err != nil {
+		s.eng.logf("[%s] open sync root: %v", s.ss.ID, err)
+		s.eng.hub.SetState(s.ss.ID, "error", err.Error())
+		return
+	}
+	s.root = root
+	defer func() {
+		s.root = nil
+		_ = root.Close()
+	}()
 	s.eng.hub.SetState(s.ss.ID, "syncing", "")
 	st, err := s.eng.state.Load(s.ss.ID)
 	if err != nil {
@@ -311,10 +326,6 @@ func (s *Syncer) syncOnce(ctx context.Context) {
 			s.eng.logf("[%s] report cursor: %v", s.ss.ID, err)
 		}
 	}
-}
-
-func (s *Syncer) abs(rel string) string {
-	return joinRel(s.cfg.LocalRoot, rel)
 }
 
 func (s *Syncer) save(st *state.State) {

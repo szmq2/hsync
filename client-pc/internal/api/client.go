@@ -5,8 +5,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -21,13 +23,56 @@ type Client struct {
 	HTTP    *http.Client
 }
 
-// New creates a client with a sane timeout.
-func New(baseURL, token string) *Client {
+// New validates the server URL and creates a client with a sane timeout.
+func New(baseURL, token string) (*Client, error) {
+	normalized, err := ValidateServerURL(baseURL)
+	if err != nil {
+		return nil, err
+	}
 	return &Client{
-		BaseURL: strings.TrimRight(baseURL, "/"),
+		BaseURL: normalized,
 		Token:   token,
 		HTTP:    &http.Client{Timeout: 60 * time.Second},
+	}, nil
+}
+
+// ValidateServerURL rejects plaintext HTTP to non-loopback hosts.
+func ValidateServerURL(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errors.New("server_url is empty")
 	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid server_url: %w", err)
+	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	switch u.Scheme {
+	case "http", "https":
+	default:
+		return "", fmt.Errorf("unsupported server_url scheme %q", u.Scheme)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return "", errors.New("server_url has no host")
+	}
+	if u.User != nil {
+		return "", errors.New("server_url must not contain userinfo")
+	}
+	if u.Scheme == "http" && !isLoopbackHost(host) {
+		return "", fmt.Errorf("refusing plaintext http:// to non-loopback host %q; use https://", host)
+	}
+	u.Path = strings.TrimRight(u.Path, "/")
+	u.Fragment = ""
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // Error is a protocol error envelope.

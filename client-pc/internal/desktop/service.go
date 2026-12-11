@@ -224,7 +224,10 @@ func (s *Service) CheckConnection(serverURL, token string) (*ConnectionInfo, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	client := api.New(serverURL, token)
+	client, err := api.New(serverURL, token)
+	if err != nil {
+		return nil, err
+	}
 	me, err := client.Me(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("无法连接服务器：%w", err)
@@ -653,7 +656,11 @@ func (s *Service) remoteSyncSets(cfg *config.Config) ([]api.SyncSet, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	return api.New(cfg.Device.ServerURL, token).SyncSets(ctx)
+	client, err := api.New(cfg.Device.ServerURL, token)
+	if err != nil {
+		return nil, err
+	}
+	return client.SyncSets(ctx)
 }
 
 // ListSyncSets returns server-authorized sync sets together with their local

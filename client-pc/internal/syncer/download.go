@@ -5,10 +5,11 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
+	"path"
 	"time"
 
 	"hsync/client-pc/internal/api"
+	"hsync/client-pc/internal/pathutil"
 	"hsync/client-pc/internal/state"
 )
 
@@ -32,35 +33,39 @@ func (p *progressWriter) Write(b []byte) (int, error) {
 }
 
 // download fetches one file version with Range resume, verifies the hash and
-// atomically installs it.
+// atomically installs it inside the sync root.
 func (s *Syncer) download(ctx context.Context, st *state.State, e api.FileEntry) error {
 	if e.Kind != "file" {
 		return fmt.Errorf("cannot download non-file %s", e.Path)
 	}
-	abs := s.abs(e.Path)
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		return err
+	if err := pathutil.ValidateRelative(e.Path); err != nil {
+		return fmt.Errorf("unsafe remote path %q: %w", e.Path, err)
+	}
+	if dir := path.Dir(e.Path); dir != "." {
+		if err := s.root.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
 	s.eng.hub.BeginTransfer(s.ss.ID, "download", e.Path, e.Size)
 	defer s.eng.hub.EndTransfer(s.ss.ID, "download", e.Path)
-	tmp := state.DownloadTempPath(abs, e.FileID, e.Version)
+	tmp := state.DownloadTempName(e.Path, e.FileID, e.Version)
 	etag := fmt.Sprintf(`"f%d-v%d-%s"`, e.FileID, e.Version, e.Hash())
 
 	for attempt := 0; attempt < 3; attempt++ {
 		offset := int64(0)
-		if info, err := os.Stat(tmp); err == nil {
+		if info, err := s.root.Stat(tmp); err == nil {
 			if info.Size() <= e.Size {
 				offset = info.Size()
 			} else {
-				_ = os.Remove(tmp)
+				_ = s.remove(tmp)
 			}
 		}
 		if offset == e.Size && e.Size > 0 {
-			if h, err := HashFile(tmp); err == nil && h == e.Hash() {
+			if h, err := s.hash(tmp); err == nil && h == e.Hash() {
 				return s.installDownloaded(st, e, tmp)
 			}
 			offset = 0
-			_ = os.Remove(tmp)
+			_ = s.remove(tmp)
 		}
 
 		flags := os.O_CREATE | os.O_WRONLY
@@ -69,7 +74,7 @@ func (s *Syncer) download(ctx context.Context, st *state.State, e api.FileEntry)
 		} else {
 			flags |= os.O_TRUNC
 		}
-		f, err := os.OpenFile(tmp, flags, 0o600)
+		f, err := s.root.OpenFile(tmp, flags, 0o600)
 		if err != nil {
 			return err
 		}
@@ -79,7 +84,7 @@ func (s *Syncer) download(ctx context.Context, st *state.State, e api.FileEntry)
 		res, err := s.eng.api.Download(ctx, s.ss.ID, e.FileID, e.Version, offset, etag, pw)
 		closeErr := f.Close()
 		if err != nil {
-			_ = os.Remove(tmp)
+			_ = s.remove(tmp)
 			if api.IsCode(err, "version_not_current") {
 				return errVersionNotCurrent
 			}
@@ -89,20 +94,20 @@ func (s *Syncer) download(ctx context.Context, st *state.State, e api.FileEntry)
 			return err
 		}
 		if closeErr != nil {
-			_ = os.Remove(tmp)
+			_ = s.remove(tmp)
 			return closeErr
 		}
 		if res.Status == 200 && offset > 0 {
 			// Server ignored Range; the temp file now contains duplicated data.
-			_ = os.Remove(tmp)
+			_ = s.remove(tmp)
 			continue
 		}
-		h, err := HashFile(tmp)
+		h, err := s.hash(tmp)
 		if err != nil {
 			return err
 		}
 		if h != e.Hash() {
-			_ = os.Remove(tmp)
+			_ = s.remove(tmp)
 			if attempt < 2 {
 				continue
 			}
@@ -114,18 +119,17 @@ func (s *Syncer) download(ctx context.Context, st *state.State, e api.FileEntry)
 }
 
 func (s *Syncer) installDownloaded(st *state.State, e api.FileEntry, tmp string) error {
-	abs := s.abs(e.Path)
-	if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+	if err := s.remove(e.Path); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, abs); err != nil {
+	if err := s.root.Rename(tmp, e.Path); err != nil {
 		return err
 	}
 	mtime := time.UnixMilli(e.Mtime)
-	_ = os.Chtimes(abs, mtime, mtime)
+	_ = s.root.Chtimes(e.Path, mtime, mtime)
 	size := e.Size
 	localMtime := e.Mtime
-	if info, err := os.Stat(abs); err == nil {
+	if info, err := s.root.Stat(e.Path); err == nil {
 		size = info.Size()
 		localMtime = info.ModTime().UnixMilli()
 	}

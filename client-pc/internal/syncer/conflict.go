@@ -4,14 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"path"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
+	"hsync/client-pc/internal/pathutil"
 	"hsync/client-pc/internal/state"
 )
 
@@ -62,28 +60,34 @@ func (s *Syncer) conflictPath(rel string, attempt int) string {
 // uploadConflictCopy copies the local file to a new path and uploads that copy
 // with base_version=0.
 func (s *Syncer) uploadConflictCopy(ctx context.Context, st *state.State, rel string) (string, error) {
-	src := s.abs(rel)
+	if err := pathutil.ValidateRelative(rel); err != nil {
+		return "", fmt.Errorf("unsafe path %q: %w", rel, err)
+	}
 	for attempt := 0; attempt < 100; attempt++ {
 		cpRel := s.conflictPath(rel, attempt)
-		cpAbs := s.abs(cpRel)
-		if _, err := os.Stat(cpAbs); err == nil {
+		if err := pathutil.ValidateRelative(cpRel); err != nil {
+			return "", fmt.Errorf("unsafe conflict path %q: %w", cpRel, err)
+		}
+		if exists, _, _, _, err := s.stat(cpRel); err != nil {
+			return "", err
+		} else if exists {
 			continue
 		}
 		if _, ok := st.Entries[cpRel]; ok {
 			continue
 		}
-		if err := copyFile(src, cpAbs); err != nil {
+		if err := s.copyFile(rel, cpRel); err != nil {
 			return "", err
 		}
 		_, err := s.uploadFile(ctx, st, cpRel, 0)
 		var vc *versionConflictError
 		var pc *pathConflictError
 		if errors.As(err, &vc) || errors.As(err, &pc) {
-			_ = os.Remove(cpAbs)
+			_ = s.remove(cpRel)
 			continue
 		}
 		if err != nil {
-			_ = os.Remove(cpAbs)
+			_ = s.remove(cpRel)
 			return "", err
 		}
 		s.logf("[%s] conflict copy created: %s -> %s", s.ss.ID, rel, cpRel)
@@ -91,40 +95,4 @@ func (s *Syncer) uploadConflictCopy(ctx context.Context, st *state.State, rel st
 		return cpRel, nil
 	}
 	return "", fmt.Errorf("could not allocate a conflict copy name for %s", rel)
-}
-
-func copyFile(src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	info, err := in.Stat()
-	if err != nil {
-		return err
-	}
-	if dir := filepath.Dir(dst); dir != "." {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
-		}
-	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, info.Mode().Perm())
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		out.Close()
-		_ = os.Remove(dst)
-		return err
-	}
-	if err := out.Sync(); err != nil {
-		out.Close()
-		_ = os.Remove(dst)
-		return err
-	}
-	if err := out.Close(); err != nil {
-		return err
-	}
-	_ = os.Chtimes(dst, info.ModTime(), info.ModTime())
-	return nil
 }

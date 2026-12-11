@@ -6,10 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"time"
 
 	"hsync/client-pc/internal/api"
+	"hsync/client-pc/internal/pathutil"
 	"hsync/client-pc/internal/state"
 )
 
@@ -49,14 +49,17 @@ func newUUID() string {
 // uploadFile uploads one local file using chunked resumable upload. On
 // version/path conflicts it returns typed errors handled by the caller.
 func (s *Syncer) uploadFile(ctx context.Context, st *state.State, rel string, baseVersion int64) (*api.FileEntry, error) {
-	abs := s.abs(rel)
-	info, err := os.Stat(abs)
+	if err := pathutil.ValidateRelative(rel); err != nil {
+		return nil, fmt.Errorf("unsafe path %q: %w", rel, err)
+	}
+	exists, isDir, size, mtime, err := s.stat(rel)
 	if err != nil {
 		return nil, err
 	}
-	size := info.Size()
-	mtime := info.ModTime().UnixMilli()
-	hash, err := HashFile(abs)
+	if !exists || isDir {
+		return nil, fmt.Errorf("%s is not a regular file", rel)
+	}
+	hash, err := s.hash(rel)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +108,7 @@ func (s *Syncer) uploadFile(ctx context.Context, st *state.State, rel string, ba
 		for _, i := range session.ReceivedParts {
 			received[i] = true
 		}
-		if err := s.uploadParts(ctx, st, abs, session, received); err != nil {
+		if err := s.uploadParts(ctx, st, rel, session, received); err != nil {
 			if api.IsCode(err, "upload_expired") || api.IsCode(err, "upload_aborted") {
 				delete(st.Uploads, rel)
 				pending = nil
@@ -168,11 +171,11 @@ func (s *Syncer) mapUploadError(err error) error {
 	return err
 }
 
-func (s *Syncer) uploadParts(ctx context.Context, st *state.State, abs string, session *api.UploadSession, received map[int]bool) error {
+func (s *Syncer) uploadParts(ctx context.Context, st *state.State, rel string, session *api.UploadSession, received map[int]bool) error {
 	if session.Size <= 0 {
 		return nil
 	}
-	f, err := os.Open(abs)
+	f, err := s.root.Open(rel)
 	if err != nil {
 		return err
 	}

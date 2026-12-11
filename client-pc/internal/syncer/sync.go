@@ -5,13 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"path"
-	"path/filepath"
 	"sort"
 	"strings"
 
 	"hsync/client-pc/internal/api"
+	"hsync/client-pc/internal/pathutil"
 	"hsync/client-pc/internal/state"
 )
 
@@ -19,10 +18,6 @@ var (
 	errCursorExpired     = errors.New("cursor expired")
 	errVersionNotCurrent = errors.New("version not current")
 )
-
-func joinRel(root, rel string) string {
-	return filepath.Join(root, filepath.FromSlash(rel))
-}
 
 func (s *Syncer) logf(format string, args ...any) {
 	s.eng.logf(format, args...)
@@ -168,6 +163,10 @@ func (s *Syncer) applyRemoteEntry(ctx context.Context, st *state.State, e api.Fi
 	if s.ss.Mode == modeUploadOnly {
 		return nil
 	}
+	if err := pathutil.ValidateRelative(e.Path); err != nil {
+		s.logf("[%s] rejected unsafe remote path %q: %v", s.ss.ID, e.Path, err)
+		return nil
+	}
 	if e.Deleted || ignored(s.cfg.Ignore, e.Path, e.Kind == "dir") {
 		return nil
 	}
@@ -175,8 +174,7 @@ func (s *Syncer) applyRemoteEntry(ctx context.Context, st *state.State, e api.Fi
 	if stE != nil && stE.Version >= e.Version {
 		return nil
 	}
-	abs := s.abs(e.Path)
-	exists, isDir, size, mtime, err := localInfo(abs)
+	exists, isDir, size, mtime, err := s.stat(e.Path)
 	if err != nil {
 		return err
 	}
@@ -184,14 +182,14 @@ func (s *Syncer) applyRemoteEntry(ctx context.Context, st *state.State, e api.Fi
 	if e.Kind == "dir" {
 		if exists && !isDir {
 			aside := s.asidePath(e.Path)
-			if err := os.Rename(abs, s.abs(aside)); err != nil {
+			if err := s.rename(e.Path, aside); err != nil {
 				return err
 			}
 			s.logf("[%s] remote dir %s replaced local file; moved to %s", s.ss.ID, e.Path, aside)
 			exists = false
 		}
 		if !exists {
-			if err := ensureDir(abs); err != nil {
+			if err := s.ensureDir(e.Path); err != nil {
 				return err
 			}
 		}
@@ -205,7 +203,7 @@ func (s *Syncer) applyRemoteEntry(ctx context.Context, st *state.State, e api.Fi
 	// Remote file.
 	if exists && isDir {
 		aside := s.asidePath(e.Path)
-		if err := os.Rename(abs, s.abs(aside)); err != nil {
+		if err := s.rename(e.Path, aside); err != nil {
 			return err
 		}
 		s.logf("[%s] remote file %s replaced local dir; moved to %s", s.ss.ID, e.Path, aside)
@@ -215,7 +213,7 @@ func (s *Syncer) applyRemoteEntry(ctx context.Context, st *state.State, e api.Fi
 		return s.download(ctx, st, e)
 	}
 
-	localHash, err := HashFile(abs)
+	localHash, err := s.hash(e.Path)
 	if err != nil {
 		return err
 	}
@@ -234,7 +232,7 @@ func (s *Syncer) applyRemoteEntry(ctx context.Context, st *state.State, e api.Fi
 	if _, err := s.uploadConflictCopy(ctx, st, e.Path); err != nil {
 		return err
 	}
-	if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+	if err := s.remove(e.Path); err != nil {
 		return err
 	}
 	return s.download(ctx, st, e)
@@ -242,6 +240,10 @@ func (s *Syncer) applyRemoteEntry(ctx context.Context, st *state.State, e api.Fi
 
 func (s *Syncer) applyRemoteDelete(ctx context.Context, st *state.State, ch api.Change) error {
 	if s.ss.Mode == modeUploadOnly {
+		return nil
+	}
+	if err := pathutil.ValidateRelative(ch.Path); err != nil {
+		s.logf("[%s] rejected unsafe remote delete path %q: %v", s.ss.ID, ch.Path, err)
 		return nil
 	}
 	if ignored(s.cfg.Ignore, ch.Path, ch.Kind == "dir") {
@@ -255,26 +257,25 @@ func (s *Syncer) applyRemoteDelete(ctx context.Context, st *state.State, ch api.
 	if stE.Version >= ch.Version {
 		return nil
 	}
-	abs := s.abs(ch.Path)
-	exists, isDir, _, _, err := localInfo(abs)
+	exists, isDir, _, _, err := s.stat(ch.Path)
 	if err != nil {
 		return err
 	}
 	if exists {
 		if isDir {
 			// Children are deleted by their own change entries first.
-			_ = os.Remove(abs)
+			_ = s.remove(ch.Path)
 		} else {
-			hash, hashErr := HashFile(abs)
+			hash, hashErr := s.hash(ch.Path)
 			if hashErr == nil && stE.Kind == "file" && hash != stE.LocalHash && s.ss.Mode == modeBidirectional {
 				if _, err := s.uploadConflictCopy(ctx, st, ch.Path); err != nil {
 					return err
 				}
 			}
-			if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+			if err := s.remove(ch.Path); err != nil {
 				return err
 			}
-			removeEmptyParents(abs, s.cfg.LocalRoot)
+			s.removeEmptyParents(ch.Path)
 		}
 	}
 	st.Entries[ch.Path] = &state.Entry{
@@ -331,6 +332,10 @@ func (s *Syncer) pushLocal(ctx context.Context, st *state.State) error {
 	}
 
 	for rel, stE := range st.Entries {
+		if err := pathutil.ValidateRelative(rel); err != nil {
+			s.logf("[%s] rejected unsafe state path %q: %v", s.ss.ID, rel, err)
+			continue
+		}
 		if stE.Deleted || !stE.Present {
 			continue
 		}
@@ -342,7 +347,7 @@ func (s *Syncer) pushLocal(ctx context.Context, st *state.State) error {
 		}
 		// A partial download may be in progress; resume it instead of
 		// treating the missing file as a local delete.
-		if _, err := os.Stat(state.DownloadTempPath(s.abs(rel), stE.FileID, stE.Version)); err == nil {
+		if exists, _, _, _, err := s.stat(state.DownloadTempName(rel, stE.FileID, stE.Version)); err == nil && exists {
 			if err := s.download(ctx, st, fileEntryOf(stE, s.ss.ID, rel)); err != nil {
 				return err
 			}
@@ -361,8 +366,7 @@ func (s *Syncer) mkdir(ctx context.Context, st *state.State, rel string) error {
 		if api.IsCode(err, "path_conflict") {
 			current, ok := api.CurrentEntry(err)
 			if ok && current.Kind == "dir" {
-				abs := s.abs(rel)
-				_, _, _, mtime, _ := localInfo(abs)
+				_, _, _, mtime, _ := s.stat(rel)
 				st.Entries[rel] = &state.Entry{
 					FileID: current.FileID, Kind: "dir", Version: current.Version,
 					Mtime: current.Mtime, LocalMtime: mtime, Present: true,
@@ -372,7 +376,7 @@ func (s *Syncer) mkdir(ctx context.Context, st *state.State, rel string) error {
 			if ok && current.Kind == "file" {
 				// Local directory collides with a remote file.
 				aside := s.asidePath(rel)
-				if err := os.Rename(s.abs(rel), s.abs(aside)); err != nil {
+				if err := s.rename(rel, aside); err != nil {
 					return err
 				}
 				s.logf("[%s] remote file %s replaced local dir; moved to %s", s.ss.ID, rel, aside)
@@ -381,8 +385,7 @@ func (s *Syncer) mkdir(ctx context.Context, st *state.State, rel string) error {
 		}
 		return err
 	}
-	abs := s.abs(rel)
-	_, _, _, mtime, _ := localInfo(abs)
+	_, _, _, mtime, _ := s.stat(rel)
 	st.Entries[rel] = &state.Entry{
 		FileID: entry.FileID, Kind: "dir", Version: entry.Version,
 		Mtime: entry.Mtime, LocalMtime: mtime, Present: true,
@@ -392,7 +395,6 @@ func (s *Syncer) mkdir(ctx context.Context, st *state.State, rel string) error {
 
 func (s *Syncer) reconcileLocalFile(ctx context.Context, st *state.State, le LocalEntry) error {
 	rel := le.Path
-	abs := s.abs(rel)
 	stE := st.Entries[rel]
 
 	if stE != nil && !stE.Deleted && stE.Kind == "dir" {
@@ -401,10 +403,10 @@ func (s *Syncer) reconcileLocalFile(ctx context.Context, st *state.State, le Loc
 		if _, err := s.uploadConflictCopy(ctx, st, rel); err != nil {
 			return err
 		}
-		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+		if err := s.remove(rel); err != nil {
 			return err
 		}
-		if err := ensureDir(abs); err != nil {
+		if err := s.ensureDir(rel); err != nil {
 			return err
 		}
 		st.Entries[rel] = &state.Entry{
@@ -419,7 +421,7 @@ func (s *Syncer) reconcileLocalFile(ctx context.Context, st *state.State, le Loc
 		return nil
 	}
 
-	hash, err := HashFile(abs)
+	hash, err := s.hash(rel)
 	if err != nil {
 		return err
 	}
@@ -447,13 +449,12 @@ func (s *Syncer) reconcileLocalFile(ctx context.Context, st *state.State, le Loc
 }
 
 func (s *Syncer) resolveUploadConflict(ctx context.Context, st *state.State, rel string, current *api.FileEntry) error {
-	abs := s.abs(rel)
-	localHash, err := HashFile(abs)
+	localHash, err := s.hash(rel)
 	if err != nil {
 		return err
 	}
 	if current != nil && !current.Deleted && current.Kind == "file" && current.Hash() == localHash {
-		_, _, size, mtime, _ := localInfo(abs)
+		_, _, size, mtime, _ := s.stat(rel)
 		s.adoptLocal(st, *current, size, mtime, localHash)
 		s.logf("[%s] conflict resolved: remote already has %s", s.ss.ID, rel)
 		return nil
@@ -463,7 +464,7 @@ func (s *Syncer) resolveUploadConflict(ctx context.Context, st *state.State, rel
 		if _, err := s.uploadConflictCopy(ctx, st, rel); err != nil {
 			return err
 		}
-		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+		if err := s.remove(rel); err != nil {
 			return err
 		}
 		st.Entries[rel] = &state.Entry{
@@ -481,10 +482,10 @@ func (s *Syncer) resolveUploadConflict(ctx context.Context, st *state.State, rel
 		return err
 	}
 	if current.Kind == "dir" {
-		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+		if err := s.remove(rel); err != nil {
 			return err
 		}
-		if err := ensureDir(abs); err != nil {
+		if err := s.ensureDir(rel); err != nil {
 			return err
 		}
 		st.Entries[rel] = &state.Entry{
@@ -493,7 +494,7 @@ func (s *Syncer) resolveUploadConflict(ctx context.Context, st *state.State, rel
 		}
 		return nil
 	}
-	if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+	if err := s.remove(rel); err != nil {
 		return err
 	}
 	return s.download(ctx, st, *current)
@@ -506,14 +507,13 @@ func (s *Syncer) resolvePathConflict(ctx context.Context, st *state.State, rel s
 		return err
 	}
 	if current.Kind == "dir" {
-		abs := s.abs(rel)
 		if _, err := s.uploadConflictCopy(ctx, st, rel); err != nil {
 			return err
 		}
-		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+		if err := s.remove(rel); err != nil {
 			return err
 		}
-		if err := ensureDir(abs); err != nil {
+		if err := s.ensureDir(rel); err != nil {
 			return err
 		}
 		st.Entries[rel] = &state.Entry{
@@ -522,22 +522,25 @@ func (s *Syncer) resolvePathConflict(ctx context.Context, st *state.State, rel s
 		}
 		return nil
 	}
-	abs := s.abs(rel)
-	if h, err := HashFile(abs); err == nil && h == current.Hash() {
-		_, _, size, mtime, _ := localInfo(abs)
+	if h, err := s.hash(rel); err == nil && h == current.Hash() {
+		_, _, size, mtime, _ := s.stat(rel)
 		s.adoptLocal(st, *current, size, mtime, h)
 		return nil
 	}
 	if _, err := s.uploadConflictCopy(ctx, st, rel); err != nil {
 		return err
 	}
-	if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+	if err := s.remove(rel); err != nil {
 		return err
 	}
 	return s.download(ctx, st, *current)
 }
 
 func (s *Syncer) propagateLocalDelete(ctx context.Context, st *state.State, rel string, stE *state.Entry) error {
+	if err := pathutil.ValidateRelative(rel); err != nil {
+		s.logf("[%s] rejected unsafe delete path %q: %v", s.ss.ID, rel, err)
+		return nil
+	}
 	if s.ss.Mode == modeUploadOnly {
 		stE.Present = false
 		return nil
@@ -627,25 +630,28 @@ func (s *Syncer) logConfirmation(err error) {
 // restoreReadOnly mirrors the server tree, overwriting local edits/deletes.
 func (s *Syncer) restoreReadOnly(ctx context.Context, st *state.State) error {
 	for rel, e := range st.Entries {
+		if err := pathutil.ValidateRelative(rel); err != nil {
+			s.logf("[%s] rejected unsafe state path %q: %v", s.ss.ID, rel, err)
+			continue
+		}
 		if e.Deleted || ignored(s.cfg.Ignore, rel, e.Kind == "dir") {
 			continue
 		}
-		abs := s.abs(rel)
-		exists, isDir, size, mtime, err := localInfo(abs)
+		exists, isDir, size, mtime, err := s.stat(rel)
 		if err != nil {
 			return err
 		}
 		if e.Kind == "dir" {
 			if exists && !isDir {
 				aside := s.asidePath(rel)
-				if err := os.Rename(abs, s.abs(aside)); err != nil {
+				if err := s.rename(rel, aside); err != nil {
 					return err
 				}
 				s.logf("[%s] read-only: moved local file %s to %s", s.ss.ID, rel, aside)
 				exists = false
 			}
 			if !exists {
-				if err := ensureDir(abs); err != nil {
+				if err := s.ensureDir(rel); err != nil {
 					return err
 				}
 			}
@@ -653,7 +659,7 @@ func (s *Syncer) restoreReadOnly(ctx context.Context, st *state.State) error {
 		}
 		if exists && isDir {
 			aside := s.asidePath(rel)
-			if err := os.Rename(abs, s.abs(aside)); err != nil {
+			if err := s.rename(rel, aside); err != nil {
 				return err
 			}
 			s.logf("[%s] read-only: moved local dir %s to %s", s.ss.ID, rel, aside)
@@ -668,7 +674,7 @@ func (s *Syncer) restoreReadOnly(ctx context.Context, st *state.State) error {
 		if size == e.LocalSize && mtime == e.LocalMtime {
 			continue
 		}
-		h, err := HashFile(abs)
+		h, err := s.hash(rel)
 		if err != nil {
 			return err
 		}
@@ -695,24 +701,6 @@ func fileEntryOf(e *state.Entry, syncSetID, rel string) api.FileEntry {
 	}
 }
 
-func removeEmptyParents(abs, root string) {
-	dir := filepath.Dir(abs)
-	root = filepath.Clean(root)
-	for {
-		if dir == root || !strings.HasPrefix(dir, root) {
-			return
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil || len(entries) > 0 {
-			return
-		}
-		if os.Remove(dir) != nil {
-			return
-		}
-		dir = filepath.Dir(dir)
-	}
-}
-
 // asidePath returns a free local path used to preserve colliding content.
 func (s *Syncer) asidePath(rel string) string {
 	dir, base := path.Split(rel)
@@ -725,7 +713,10 @@ func (s *Syncer) asidePath(rel string) string {
 			suffix = fmt.Sprintf("-%d", i+1)
 		}
 		candidate := dir + stem + ".hsync-local-" + ts + suffix + ext
-		if _, err := os.Stat(s.abs(candidate)); os.IsNotExist(err) {
+		if pathutil.ValidateRelative(candidate) != nil {
+			continue
+		}
+		if exists, _, _, _, err := s.stat(candidate); err == nil && !exists {
 			return candidate
 		}
 	}

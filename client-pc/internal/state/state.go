@@ -110,7 +110,8 @@ func (s *Store) Save(st *State) error {
 	return os.Rename(tmp, path)
 }
 
-// DownloadTempPath returns a resumable download temp path next to target.
-func DownloadTempPath(target string, fileID, version int64) string {
-	return fmt.Sprintf("%s.hsync-%d-v%d.part", target, fileID, version)
+// DownloadTempName returns a resumable download temp name relative to the
+// sync root, next to the target path.
+func DownloadTempName(rel string, fileID, version int64) string {
+	return fmt.Sprintf("%s.hsync-%d-v%d.part", rel, fileID, version)
 }
