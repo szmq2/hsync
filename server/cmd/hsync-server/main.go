@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"hsync/server/internal/admin"
 	"hsync/server/internal/api"
 	"hsync/server/internal/store"
 )
@@ -35,6 +37,8 @@ func main() {
 		runDevice(os.Args[2:])
 	case "sync-set":
 		runSyncSet(os.Args[2:])
+	case "admin":
+		runAdmin(os.Args[2:])
 	case "version", "--version", "-version":
 		fmt.Println(version)
 	default:
@@ -50,6 +54,7 @@ commands:
   serve        start the HTTP/WebSocket server
   device       manage devices (add, list, revoke)
   sync-set     manage sync sets (add, list, grant, revoke)
+  admin        manage the web console (set-password)
   version      print the server version`)
 }
 
@@ -121,17 +126,22 @@ func runServe(args []string) {
 	go maintenanceLoop(ctx, "upload cleanup", 15*time.Minute, st.CleanupUploads)
 
 	hub := api.NewHub(st)
-	router := api.NewRouter(st, hub, api.Options{
+	apiRouter := api.NewRouter(st, hub, api.Options{
 		Version:          version,
 		DefaultChunkSize: store.DefaultChunkSize,
 		MaxChunkSize:     store.MaxChunkSize,
 		MaxBatchItems:    1000,
 		MaxPathBytes:     1024,
 	})
+	adminHandler := admin.NewHandler(st, admin.Options{Version: version, Notify: hub.Notify})
+	root := http.NewServeMux()
+	root.Handle("/admin", adminHandler)
+	root.Handle("/admin/", adminHandler)
+	root.Handle("/", apiRouter)
 
 	srv := &http.Server{
 		Addr:              *addr,
-		Handler:           router,
+		Handler:           root,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
@@ -261,6 +271,44 @@ func (v *stringList) Set(raw string) error {
 		}
 	}
 	return nil
+}
+
+func runAdmin(args []string) {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: hsync-server admin set-password [flags]")
+		os.Exit(2)
+	}
+	switch args[0] {
+	case "set-password":
+		fs := flag.NewFlagSet("admin set-password", flag.ExitOnError)
+		dataDir := fs.String("data", "./data", "data directory")
+		password := fs.String("password", "", "administrator password (omit to read from stdin)")
+		_ = fs.Parse(args[1:])
+		pw := *password
+		if pw == "" {
+			input, err := io.ReadAll(os.Stdin)
+			if err != nil {
+				log.Fatalf("read password from stdin: %v", err)
+			}
+			pw = strings.TrimRight(string(input), "\r\n")
+		}
+		if len(pw) < 8 {
+			log.Fatal("password must be at least 8 characters")
+		}
+		hash, err := admin.HashPassword(pw)
+		if err != nil {
+			log.Fatalf("hash password: %v", err)
+		}
+		st := adminStore(*dataDir)
+		defer st.Close()
+		if err := st.SetAdminPassword(context.Background(), hash); err != nil {
+			log.Fatalf("set admin password: %v", err)
+		}
+		fmt.Println("admin password updated; open /admin to log in")
+	default:
+		fmt.Fprintln(os.Stderr, "unknown admin command")
+		os.Exit(2)
+	}
 }
 
 func runSyncSet(args []string) {

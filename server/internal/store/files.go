@@ -158,6 +158,10 @@ func (s *Store) ensureParentsTx(ctx context.Context, tx *sql.Tx, ss *SyncSet, pa
 	if err := mkdirAll(root); err != nil {
 		return 0, err
 	}
+	var devicePtr *string
+	if deviceID != "" {
+		devicePtr = &deviceID
+	}
 	segments := strings.Split(path, "/")
 	var maxSeq int64
 	now := nowMs()
@@ -211,7 +215,7 @@ func (s *Store) ensureParentsTx(ctx context.Context, tx *sql.Tx, ss *SyncSet, pa
 			Size:      0,
 			Version:   version,
 			Mtime:     now,
-			DeviceID:  &deviceID,
+			DeviceID:  devicePtr,
 			CreatedAt: now,
 		})
 		if err != nil {

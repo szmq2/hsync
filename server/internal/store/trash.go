@@ -145,6 +145,27 @@ func (s *Store) RestoreTrash(ctx context.Context, deviceID, trashID, destPath st
 	if ss.Mode == ModeReadOnly {
 		return nil, 0, apierr.Forbidden("mode_read_only", "sync set is read-only")
 	}
+	return s.restoreTrashLocked(ctx, ss, t, destPath, &deviceID)
+}
+
+// RestoreTrashAsAdmin restores a trash entry from the admin console. It skips
+// device-scope checks and records the change without a device id.
+func (s *Store) RestoreTrashAsAdmin(ctx context.Context, trashID, destPath string) (*FileEntry, int64, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	t, err := s.getTrash(ctx, trashID)
+	if err != nil {
+		return nil, 0, err
+	}
+	ss, err := s.GetSyncSet(ctx, t.SyncSetID)
+	if err != nil {
+		return nil, 0, err
+	}
+	return s.restoreTrashLocked(ctx, ss, t, destPath, nil)
+}
+
+func (s *Store) restoreTrashLocked(ctx context.Context, ss *SyncSet, t *TrashEntry, destPath string, device *string) (*FileEntry, int64, error) {
 	if t.RestoredAt != nil {
 		return nil, 0, apierr.Conflict("path_conflict", "trash entry has already been restored", nil)
 	}
@@ -187,6 +208,10 @@ func (s *Store) RestoreTrash(ctx context.Context, deviceID, trashID, destPath st
 	} else {
 		version = existing.Version + 1
 	}
+	deviceID := ""
+	if device != nil {
+		deviceID = *device
+	}
 	parentsSeq, err := s.ensureParentsTx(ctx, tx, ss, destPath, deviceID)
 	if err != nil {
 		return nil, 0, err
@@ -223,11 +248,10 @@ func (s *Store) RestoreTrash(ctx context.Context, deviceID, trashID, destPath st
 		return nil, 0, err
 	}
 	restored = true
-	device := deviceID
 	changeSeq, err := insertChangeTx(ctx, tx, Change{
 		SyncSetID: ss.ID, FileID: entry.FileID, Op: "restore", Path: destPath, Kind: "file",
 		Size: entry.Size, ContentHash: entry.ContentHash, Version: entry.Version, Mtime: now,
-		DeviceID: &device, CreatedAt: now,
+		DeviceID: device, CreatedAt: now,
 	})
 	if err != nil {
 		rollbackFS()
@@ -267,13 +291,28 @@ func (s *Store) PurgeTrash(ctx context.Context, deviceID, trashID string) error 
 	if _, err := s.GetSyncSetForDevice(ctx, deviceID, t.SyncSetID); err != nil {
 		return err
 	}
+	return s.purgeTrashLocked(ctx, t)
+}
+
+// PurgeTrashAsAdmin permanently deletes a trash entry from the admin console.
+func (s *Store) PurgeTrashAsAdmin(ctx context.Context, trashID string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	t, err := s.getTrash(ctx, trashID)
+	if err != nil {
+		return err
+	}
+	return s.purgeTrashLocked(ctx, t)
+}
+
+func (s *Store) purgeTrashLocked(ctx context.Context, t *TrashEntry) error {
 	if t.RestoredAt == nil {
 		if abs, err := s.trashStoragePath(t.StoragePath); err == nil {
 			_ = os.Remove(abs)
 			_ = os.Remove(filepath.Dir(abs))
 		}
 	}
-	_, err = s.db.ExecContext(ctx, `DELETE FROM trash WHERE id = ?`, t.ID)
+	_, err := s.db.ExecContext(ctx, `DELETE FROM trash WHERE id = ?`, t.ID)
 	return err
 }
 

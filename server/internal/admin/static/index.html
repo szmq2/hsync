@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>hsync 管理后台</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="login-view" class="login-wrap" hidden>
+    <form id="login-form" class="login-card">
+      <h1>hsync 管理后台</h1>
+      <p class="muted">请输入管理员密码</p>
+      <input id="login-password" type="password" autocomplete="current-password" placeholder="管理员密码" required>
+      <button type="submit" class="primary">登录</button>
+      <p id="login-error" class="error" hidden></p>
+    </form>
+  </div>
+
+  <div id="app-view" hidden>
+    <header class="topbar">
+      <div class="brand">hsync <span>管理后台</span></div>
+      <div class="top-actions">
+        <span id="server-version" class="muted"></span>
+        <button id="logout-btn" class="ghost" type="button">退出登录</button>
+      </div>
+    </header>
+    <nav id="tabs" class="tabs">
+      <button type="button" data-tab="overview" class="active">概览</button>
+      <button type="button" data-tab="devices">设备</button>
+      <button type="button" data-tab="syncsets">同步集</button>
+      <button type="button" data-tab="trash">回收站</button>
+      <button type="button" data-tab="files">文件浏览</button>
+      <button type="button" data-tab="changes">最近变更</button>
+    </nav>
+    <main id="content" class="content"></main>
+  </div>
+
+  <div id="toast" class="toast" hidden></div>
+
+  <div id="modal" class="modal" hidden>
+    <div class="modal-card" id="modal-card">
+      <h2 id="modal-title">标题</h2>
+      <div id="modal-body"></div>
+      <div class="modal-actions">
+        <button type="button" id="modal-close" class="primary">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>
