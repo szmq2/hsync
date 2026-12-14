@@ -1,12 +1,15 @@
 package store
 
 // Device is a registered client device. Token plaintext is never persisted.
+// PublicKey is the Base64 SPKI DER key bound at enrollment.
 type Device struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	CreatedAt  int64  `json:"created_at"`
-	LastSeenAt *int64 `json:"-"`
-	RevokedAt  *int64 `json:"-"`
+	ID         string  `json:"id"`
+	Name       string  `json:"name"`
+	CreatedAt  int64   `json:"created_at"`
+	LastSeenAt *int64  `json:"-"`
+	RevokedAt  *int64  `json:"-"`
+	PublicKey  *string `json:"-"`
+	EnrolledAt *int64  `json:"-"`
 }
 
 // SyncSet is a server-side synchronization root.

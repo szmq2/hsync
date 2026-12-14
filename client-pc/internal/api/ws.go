@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"log"
 	"math/rand"
-	"net/http"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -53,8 +52,11 @@ func (c *Client) RunWS(ctx context.Context, syncSetIDs []string, onNotify func(s
 }
 
 func (c *Client) wsOnce(ctx context.Context, wsURL string, ids []string, onNotify func(string)) bool {
-	header := http.Header{}
-	header.Set("Authorization", "Bearer "+c.Token)
+	header, err := websocketHeaders(wsURL, c.DeviceID, c.Key)
+	if err != nil {
+		log.Printf("ws: %v", err)
+		return false
+	}
 	dialer := websocket.Dialer{HandshakeTimeout: 15 * time.Second}
 	conn, resp, err := dialer.DialContext(ctx, wsURL, header)
 	if err != nil {

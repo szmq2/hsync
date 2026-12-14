@@ -105,7 +105,7 @@ $D='D:\hsync-runtime\data'
 
 **设备管理**
 ```powershell
-# 新增设备，输出 token（只显示一次）
+# 新增设备，输出一次性注册令牌（只显示一次，填到客户端向导完成公钥登记）
 & $S device add --data $D --name pc
 
 # 查看设备
@@ -160,7 +160,7 @@ $D='D:\hsync-runtime\data'
 启动服务后访问 `http://127.0.0.1:8443/admin/`（启用 TLS 时改为 `https://`）。后台功能：概览（设备/在线数、同步集、存储占用、回收站）、设备新增/吊销、同步集创建与模式修改、多设备授权/撤销、回收站恢复与永久删除（需二次确认）、按同步集浏览 `data/files`（列表/网格视图，图片懒加载缩略图）、在线预览图片/PDF/文本/Markdown（goldmark 渲染 + bluemonday 净化）/音频/视频（音视频支持 Range 拖动）并下载（Range）、最近变更，只读。
 
 安全说明：
-- 管理员独立登录，不复用设备 token；密码只保存 argon2id 哈希。
+- 管理员独立登录，不复用设备密钥；密码只保存 argon2id 哈希。
 - 登录后使用 HttpOnly、SameSite=Strict 的 session cookie；所有写操作校验 `X-CSRF-Token`。
 - 登录失败限速（同一来源 15 分钟 5 次）。
 - 会话保存在内存中，重启服务或重新执行 `admin set-password` 后需要重新登录。
@@ -181,17 +181,17 @@ tailscale serve status
 tailscale serve reset
 ```
 
-访问地址（示例主机名 `huawei.tail4aab7c.ts.net`，以 `tailscale status` 为准）：
-- 管理后台：`https://huawei.tail4aab7c.ts.net/admin/`
-- 客户端 `server_url`：`https://huawei.tail4aab7c.ts.net`（默认 443）
+访问地址（示例主机名 `<server>.<tailnet>.ts.net`，以 `tailscale status` 为准）：
+- 管理后台：`https://<server>.<tailnet>.ts.net/admin/`
+- 客户端 `server_url`：`https://<server>.<tailnet>.ts.net`（默认 443）
 
 也可不用 serve，改用手动证书让服务端直接提供 TLS（`--tls-cert` 与 `--tls-key` 必须同时提供）：
 
 ```powershell
-tailscale cert huawei.tail4aab7c.ts.net
+tailscale cert <server>.<tailnet>.ts.net
 & $S serve --data $D --addr 0.0.0.0:8443 `
-  --tls-cert huawei.tail4aab7c.ts.net.crt `
-  --tls-key huawei.tail4aab7c.ts.net.key
+  --tls-cert <server>.<tailnet>.ts.net.crt `
+  --tls-key <server>.<tailnet>.ts.net.key
 ```
 
 `--addr 0.0.0.0:8443` 会同时在局域网可见，只想暴露给 Tailscale 时可改用本机 tailscale IP。未提供 TLS 时只能监听回环地址；推荐使用 `tailscale serve`，无需把监听地址改成非回环。

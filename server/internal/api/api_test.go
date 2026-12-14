@@ -2,7 +2,12 @@ package api_test
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -10,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -24,11 +30,52 @@ import (
 const chunkSize = 1 << 20
 
 type testEnv struct {
-	st      *store.Store
-	srv     *httptest.Server
-	token   string
-	device  *store.Device
-	syncSet *store.SyncSet
+	st       *store.Store
+	srv      *httptest.Server
+	device   *store.Device
+	syncSet  *store.SyncSet
+	deviceID string
+	key      *ecdsa.PrivateKey
+}
+
+// newDeviceKey generates a P-256 key pair as the client would.
+func newDeviceKey(t *testing.T) (*ecdsa.PrivateKey, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatalf("marshal public key: %v", err)
+	}
+	return key, base64.StdEncoding.EncodeToString(der)
+}
+
+// signingPayload must match the server's canonical string.
+func signingPayload(method, requestURI, timestamp, nonce string) []byte {
+	return []byte("hsync-v1\n" + method + "\n" + requestURI + "\n" + timestamp + "\n" + nonce)
+}
+
+func signHeaders(t *testing.T, key *ecdsa.PrivateKey, deviceID, method, requestURI string) http.Header {
+	t.Helper()
+	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
+	rawNonce := make([]byte, 16)
+	if _, err := rand.Read(rawNonce); err != nil {
+		t.Fatalf("nonce: %v", err)
+	}
+	nonce := hex.EncodeToString(rawNonce)
+	sum := sha256.Sum256(signingPayload(method, requestURI, timestamp, nonce))
+	sig, err := ecdsa.SignASN1(rand.Reader, key, sum[:])
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	h := http.Header{}
+	h.Set("X-Hsync-Device", deviceID)
+	h.Set("X-Hsync-Timestamp", timestamp)
+	h.Set("X-Hsync-Nonce", nonce)
+	h.Set("X-Hsync-Signature", base64.StdEncoding.EncodeToString(sig))
+	return h
 }
 
 func newTestEnv(t *testing.T, mode string, threshold int) *testEnv {
@@ -45,9 +92,13 @@ func newTestEnvWithTrash(t *testing.T, mode string, threshold int, trash store.T
 	if err != nil {
 		t.Fatalf("open store: %v", err)
 	}
-	device, token, err := st.CreateDevice(t.Context(), "test-device")
+	device, _, err := st.CreateDevice(t.Context(), "test-device")
 	if err != nil {
 		t.Fatalf("create device: %v", err)
+	}
+	key, pubKey := newDeviceKey(t)
+	if err := st.EnrollDeviceKey(t.Context(), device.ID, pubKey); err != nil {
+		t.Fatalf("enroll device key: %v", err)
 	}
 	ss, err := st.CreateSyncSet(t.Context(), "photos", "Photos", "photos", mode, threshold)
 	if err != nil {
@@ -65,7 +116,7 @@ func newTestEnvWithTrash(t *testing.T, mode string, threshold int, trash store.T
 		MaxPathBytes:     1024,
 	})
 	srv := httptest.NewServer(router)
-	env := &testEnv{st: st, srv: srv, token: token, device: device, syncSet: ss}
+	env := &testEnv{st: st, srv: srv, device: device, syncSet: ss, deviceID: device.ID, key: key}
 	t.Cleanup(func() {
 		srv.Close()
 		st.Close()
@@ -79,7 +130,9 @@ func (e *testEnv) request(t *testing.T, method, path string, body []byte, header
 	if err != nil {
 		t.Fatalf("request: %v", err)
 	}
-	req.Header.Set("Authorization", "Bearer "+e.token)
+	for k, v := range signHeaders(t, e.key, e.deviceID, req.Method, req.URL.RequestURI()) {
+		req.Header[k] = v
+	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -187,17 +240,51 @@ func TestAuthAndSyncSets(t *testing.T) {
 
 	resp, _ := http.Get(env.srv.URL + "/api/v1/me")
 	if resp.StatusCode != 401 {
-		t.Fatalf("no token status=%d", resp.StatusCode)
+		t.Fatalf("unsigned status=%d", resp.StatusCode)
 	}
 	resp.Body.Close()
 
-	resp, _ = env.request(t, "GET", "/api/v1/me", nil, map[string]string{"Authorization": "Bearer bad"})
+	badSig := base64.StdEncoding.EncodeToString([]byte("not-a-signature"))
+	resp, body := env.request(t, "GET", "/api/v1/me", nil, map[string]string{"X-Hsync-Signature": badSig})
 	if resp.StatusCode != 401 {
-		t.Fatalf("bad token status=%d", resp.StatusCode)
+		t.Fatalf("bad signature status=%d body=%s", resp.StatusCode, body)
 	}
 	resp.Body.Close()
 
-	resp, body := env.request(t, "GET", "/api/v1/me", nil, nil)
+	nonce := hex.EncodeToString([]byte("fixed-nonce-0123"))
+	timestamp := strconv.FormatInt(time.Now().Unix(), 10)
+	sum := sha256.Sum256(signingPayload("GET", "/api/v1/me", timestamp, nonce))
+	sig, err := ecdsa.SignASN1(rand.Reader, env.key, sum[:])
+	if err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	replay := map[string]string{
+		"X-Hsync-Device":    env.deviceID,
+		"X-Hsync-Timestamp": timestamp,
+		"X-Hsync-Nonce":     nonce,
+		"X-Hsync-Signature": base64.StdEncoding.EncodeToString(sig),
+	}
+	resp, body = env.request(t, "GET", "/api/v1/me", nil, replay)
+	if resp.StatusCode != 200 {
+		t.Fatalf("first replay request status=%d body=%s", resp.StatusCode, body)
+	}
+	resp.Body.Close()
+	resp, body = env.request(t, "GET", "/api/v1/me", nil, replay)
+	if resp.StatusCode != 401 || !bytes.Contains(body, []byte("replay_detected")) {
+		t.Fatalf("replay status=%d body=%s", resp.StatusCode, body)
+	}
+	resp.Body.Close()
+
+	stale := map[string]string{
+		"X-Hsync-Timestamp": strconv.FormatInt(time.Now().Add(-10*time.Minute).Unix(), 10),
+	}
+	resp, body = env.request(t, "GET", "/api/v1/me", nil, stale)
+	if resp.StatusCode != 401 || !bytes.Contains(body, []byte("stale_timestamp")) {
+		t.Fatalf("stale status=%d body=%s", resp.StatusCode, body)
+	}
+	resp.Body.Close()
+
+	resp, body = env.request(t, "GET", "/api/v1/me", nil, nil)
 	if resp.StatusCode != 200 {
 		t.Fatalf("me status=%d body=%s", resp.StatusCode, body)
 	}
@@ -226,6 +313,87 @@ func TestAuthAndSyncSets(t *testing.T) {
 	resp, body = env.request(t, "GET", "/api/v1/me", nil, nil)
 	if resp.StatusCode != 401 || !bytes.Contains(body, []byte("device_revoked")) {
 		t.Fatalf("revoked status=%d body=%s", resp.StatusCode, body)
+	}
+}
+
+func TestDeviceEnrollment(t *testing.T) {
+	env := newTestEnv(t, store.ModeBidirectional, 20)
+	device, token, err := env.st.CreateDevice(t.Context(), "phone")
+	if err != nil {
+		t.Fatalf("create device: %v", err)
+	}
+
+	// Un-enrolled devices cannot sign requests.
+	key, pubKey := newDeviceKey(t)
+	req, err := http.NewRequest("GET", env.srv.URL+"/api/v1/me", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	for k, v := range signHeaders(t, key, device.ID, "GET", "/api/v1/me") {
+		req.Header[k] = v
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	data, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 401 || !bytes.Contains(data, []byte("not_enrolled")) {
+		t.Fatalf("unenrolled status=%d body=%s", resp.StatusCode, data)
+	}
+
+	enroll := func(tok, pub string) (*http.Response, []byte) {
+		body, _ := json.Marshal(map[string]string{"public_key": pub})
+		r, err := http.NewRequest("POST", env.srv.URL+"/api/v1/devices/enroll", bytes.NewReader(body))
+		if err != nil {
+			t.Fatalf("new enroll request: %v", err)
+		}
+		r.Header.Set("Authorization", "Bearer "+tok)
+		r.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatalf("do enroll: %v", err)
+		}
+		defer resp.Body.Close()
+		out, _ := io.ReadAll(resp.Body)
+		return resp, out
+	}
+
+	if resp, body := enroll("wrong-token", pubKey); resp.StatusCode != 401 {
+		t.Fatalf("bad token enroll status=%d body=%s", resp.StatusCode, body)
+	}
+	if resp, body := enroll(token, "not-a-key"); resp.StatusCode != 400 {
+		t.Fatalf("bad key enroll status=%d body=%s", resp.StatusCode, body)
+	}
+	if resp, body := enroll(token, pubKey); resp.StatusCode != 200 {
+		t.Fatalf("enroll status=%d body=%s", resp.StatusCode, body)
+	}
+	// Same key again is idempotent.
+	if resp, body := enroll(token, pubKey); resp.StatusCode != 200 {
+		t.Fatalf("re-enroll status=%d body=%s", resp.StatusCode, body)
+	}
+	// A different key cannot take over an enrolled device.
+	_, otherPub := newDeviceKey(t)
+	if resp, body := enroll(token, otherPub); resp.StatusCode != 409 {
+		t.Fatalf("rebind status=%d body=%s", resp.StatusCode, body)
+	}
+
+	// The enrolled key now authenticates.
+	req, err = http.NewRequest("GET", env.srv.URL+"/api/v1/me", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	for k, v := range signHeaders(t, key, device.ID, "GET", "/api/v1/me") {
+		req.Header[k] = v
+	}
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("do: %v", err)
+	}
+	data, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 {
+		t.Fatalf("signed me status=%d body=%s", resp.StatusCode, data)
 	}
 }
 
@@ -575,7 +743,7 @@ func TestPathTraversalRejected(t *testing.T) {
 func TestWebSocketNotify(t *testing.T) {
 	env := newTestEnv(t, store.ModeBidirectional, 20)
 	wsURL := "ws" + strings.TrimPrefix(env.srv.URL, "http") + "/api/v1/ws"
-	header := http.Header{"Authorization": []string{"Bearer " + env.token}}
+	header := signHeaders(t, env.key, env.deviceID, "GET", "/api/v1/ws")
 	conn, _, err := websocket.DefaultDialer.Dial(wsURL, header)
 	if err != nil {
 		t.Fatalf("ws dial: %v", err)

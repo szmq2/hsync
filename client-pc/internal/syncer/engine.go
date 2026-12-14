@@ -44,11 +44,11 @@ func New(ctx context.Context, cfg *config.Config, logger *log.Logger) (*Engine, 
 	if logger == nil {
 		logger = log.Default()
 	}
-	token, err := cfg.Token()
+	key, err := cfg.PrivateKey()
 	if err != nil {
 		return nil, err
 	}
-	client, err := api.New(cfg.Device.ServerURL, token)
+	client, err := api.New(cfg.Device.ServerURL, cfg.Device.DeviceID, key)
 	if err != nil {
 		return nil, err
 	}

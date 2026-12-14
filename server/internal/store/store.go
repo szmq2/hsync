@@ -123,7 +123,7 @@ func newUUID() string {
 		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// GenerateToken returns a new device token and its SHA-256 hash.
+// GenerateToken returns a new enrollment token and its SHA-256 hash.
 func GenerateToken() (token, hash string, err error) {
 	var raw [32]byte
 	if _, err := rand.Read(raw[:]); err != nil {

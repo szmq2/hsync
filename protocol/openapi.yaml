@@ -5,14 +5,16 @@ info:
   description: |
     hsync 协议 v1 的机器可读定义。叙述性说明、同步流程与数据库设计见 `v1.md`。
 
-    除 `/healthz` 外，所有接口都需要 `Authorization: Bearer <device_token>`。
+    除 `/healthz` 外，所有接口都需要 ECDSA P-256 请求签名头：
+    `X-Hsync-Device`、`X-Hsync-Timestamp`、`X-Hsync-Nonce`、`X-Hsync-Signature`。
+    首次登记使用一次性注册令牌：`POST /api/v1/devices/enroll` + `Authorization: Bearer <enrollment_token>`。
     时间均为 Unix 毫秒，哈希为小写 SHA-256 十六进制。
 servers:
   - url: https://hsync.example.ts.net:8443
     description: Tailscale 内网 Server
 
 security:
-  - bearerAuth: []
+  - deviceSignature: []
 
 tags:
   - name: system
@@ -509,7 +511,7 @@ paths:
       tags: [websocket]
       summary: WebSocket 变更通知
       description: |
-        带 `Authorization: Bearer <token>` 发起 Upgrade。连接后发送：
+        带 `X-Hsync-Device` / `X-Hsync-Timestamp` / `X-Hsync-Nonce` / `X-Hsync-Signature` 发起 Upgrade。连接后发送：
 
         ```json
         {"type":"subscribe","sync_set_ids":["photos"]}
@@ -530,10 +532,14 @@ paths:
 
 components:
   securitySchemes:
-    bearerAuth:
-      type: http
-      scheme: bearer
-      description: 每设备独立 Token，服务端仅保存其 SHA-256。
+    deviceSignature:
+      type: apiKey
+      in: header
+      name: X-Hsync-Signature
+      description: |
+        每设备独立 ECDSA P-256 签名（Base64 DER）。同时必须携带
+        `X-Hsync-Device`、`X-Hsync-Timestamp`（Unix 秒）和单次使用的 `X-Hsync-Nonce`。
+        服务端只保存设备公钥。
 
   parameters:
     SyncSetId:

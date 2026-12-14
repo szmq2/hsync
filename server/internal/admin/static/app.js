@@ -402,6 +402,8 @@ async function renderDevices() {
         let status;
         if (d.revoked_at) {
           status = '<span class="badge bad">已吊销</span>';
+        } else if (!d.enrolled) {
+          status = '<span class="badge">待登记</span>';
         } else if (d.online) {
           status = '<span class="badge ok">在线</span>';
         } else {
@@ -428,7 +430,7 @@ async function renderDevices() {
           '<input name="name" required maxlength="128" placeholder="例如 pc、phone"></div>' +
         '<button type="submit" class="primary">新增设备</button>' +
       '</form>' +
-      '<p class="hint">新增后 token 只显示一次，请立即保存到客户端配置中。</p>' +
+      '<p class="hint">新增后注册令牌只显示一次，填到客户端向导即可完成设备公钥登记；登记后该令牌不再可用于其他设备。</p>' +
     '</div>' +
     '<div class="panel"><div class="panel-head"><h2>设备列表（' + state.devices.length + '）</h2>' +
       '<button type="button" class="small" data-action="reload">刷新</button></div>' +
@@ -761,7 +763,7 @@ el.content.addEventListener('click', async (ev) => {
       await openPreview(state.files.syncSetId, target.dataset.path || '');
     } else if (action === 'revoke-device') {
       const name = target.dataset.name || target.dataset.id;
-      if (!window.confirm('确认吊销设备“' + name + '”？吊销后该设备 token 立即失效。')) return;
+      if (!window.confirm('确认吊销设备“' + name + '”？吊销后该设备立即无法同步。')) return;
       await api('/admin/api/devices/' + encodeURIComponent(target.dataset.id) + '/revoke', { method: 'POST' });
       toast('设备已吊销');
       await render();
@@ -862,7 +864,7 @@ el.content.addEventListener('submit', async (ev) => {
       const name = form.querySelector('input[name="name"]').value.trim();
       const data = await api('/admin/api/devices', { method: 'POST', body: { name } });
       openModal('设备已创建：' + data.device.name,
-        '<p class="hint">请立即把 token 保存到客户端配置中，关闭后无法再次查看。</p>' +
+        '<p class="hint">请立即把注册令牌填入客户端向导，关闭后无法再次查看。</p>' +
         '<div class="token-box"><input id="token-value" readonly value="' + esc(data.token) + '">' +
         '<button type="button" class="small" data-action="copy-token">复制</button></div>');
       form.reset();

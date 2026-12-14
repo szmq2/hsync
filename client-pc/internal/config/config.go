@@ -3,6 +3,7 @@
 package config
 
 import (
+	"crypto/ecdsa"
 	"errors"
 	"fmt"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"strings"
 
 	"github.com/BurntSushi/toml"
+
+	"hsync/client-pc/internal/devicekey"
 )
 
 // Config is the on-disk client configuration.
@@ -21,12 +24,13 @@ type Config struct {
 	Path string `toml:"-"`
 }
 
-// DeviceConfig identifies the client device and server.
+// DeviceConfig identifies the client device and server. The private key file
+// holds the P-256 key whose public half was registered on the server.
 type DeviceConfig struct {
-	Name      string `toml:"name"`
-	ServerURL string `toml:"server_url"`
-	Token     string `toml:"token"`
-	TokenFile string `toml:"token_file"`
+	Name           string `toml:"name"`
+	ServerURL      string `toml:"server_url"`
+	DeviceID       string `toml:"device_id"`
+	PrivateKeyFile string `toml:"private_key_file"`
 }
 
 // ClientConfig holds runtime tuning.
@@ -81,11 +85,15 @@ func Load(path string) (*Config, error) {
 	if cfg.Device.ServerURL == "" {
 		return nil, errors.New("device.server_url is required")
 	}
-	if cfg.Device.Token == "" && cfg.Device.TokenFile == "" {
-		return nil, errors.New("device.token or device.token_file is required")
+	cfg.Device.DeviceID = strings.TrimSpace(cfg.Device.DeviceID)
+	if cfg.Device.DeviceID == "" {
+		return nil, errors.New("device.device_id is required")
 	}
-	if cfg.Device.TokenFile != "" && !filepath.IsAbs(cfg.Device.TokenFile) {
-		cfg.Device.TokenFile = filepath.Join(base, cfg.Device.TokenFile)
+	if cfg.Device.PrivateKeyFile == "" {
+		cfg.Device.PrivateKeyFile = "device.key"
+	}
+	if !filepath.IsAbs(cfg.Device.PrivateKeyFile) {
+		cfg.Device.PrivateKeyFile = filepath.Join(base, cfg.Device.PrivateKeyFile)
 	}
 	if cfg.Client.StateDir == "" {
 		cfg.Client.StateDir = filepath.Join(base, "state")
@@ -156,18 +164,10 @@ func pathWithin(parent, child string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+sep)
 }
 
-// Token returns the bearer token, preferring the token file.
-func (c *Config) Token() (string, error) {
-	if c.Device.TokenFile != "" {
-		raw, err := os.ReadFile(c.Device.TokenFile)
-		if err != nil {
-			return "", fmt.Errorf("read token file: %w", err)
-		}
-		token := strings.TrimSpace(string(raw))
-		if token == "" {
-			return "", errors.New("token file is empty")
-		}
-		return token, nil
+// PrivateKey loads the device private key referenced by the config.
+func (c *Config) PrivateKey() (*ecdsa.PrivateKey, error) {
+	if c.Device.PrivateKeyFile == "" {
+		return nil, errors.New("device.private_key_file is required")
 	}
-	return strings.TrimSpace(c.Device.Token), nil
+	return devicekey.Load(c.Device.PrivateKeyFile)
 }

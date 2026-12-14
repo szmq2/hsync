@@ -53,7 +53,8 @@ hs serve 127.0.0.1:8443
 [device]
 name = "mac-client"
 server_url = "https://hsync.example.com"
-token_file = "/Users/you/.config/hsync/token"
+device_id = "<登记后向导写入>"
+private_key_file = "device.key"
 ```
 
 ## 3. 安装 cloudflared 服务
@@ -220,7 +221,7 @@ curl -I https://hsync.example.com/
 | `Failed to read token file` / 启动即认证失败 | token 文件不存在、0 字节、路径写错 | `sudo wc -c` 检查；从后台重新复制 token；用 `printf` 写入并 `chmod 600` |
 | `Bootstrap failed: 5: Input/output error` | plist XML 损坏、二进制路径错误、job 已加载 | `plutil -lint`；确认 `/opt/homebrew/bin/cloudflared` 存在；先 `bootout` 再 `bootstrap` |
 | 服务启动后立即退出 | token 失效、架构不匹配、参数顺序错误 | 手动执行同一条 `tunnel run ...` 看报错；`file $(which cloudflared)` 检查架构；确认 `--token-file` 在 `run` 后 |
-| 客户端 401 | 设备 token 错误/已吊销；被 Cloudflare Access 拦截时通常是 302/403 | `hs device list` 检查设备；重新 `hs device add` 并更新客户端 `token_file`；检查 Access 策略 |
+| 客户端 401 | 设备密钥未登记/已吊销，或时间偏差超过 5 分钟；被 Cloudflare Access 拦截时通常是 302/403 | `hs device list` 确认 `enrolled=yes`；必要时重建设备并重新登记；校对客户端时钟；检查 Access 策略 |
 | 客户端报 `http://` 非回环被拒 | 客户端禁止明文 HTTP 连接非回环主机 | 外部地址使用 `https://hsync.example.com`；仅本机测试可用 `http://127.0.0.1:8443` |
 | 地址访问失败/证书异常 | 对外地址误带 `8443` | 客户端和后台都用 `https://hsync.example.com`，不要加端口 |
 

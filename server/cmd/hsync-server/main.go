@@ -224,8 +224,8 @@ func runDevice(args []string) {
 		if err != nil {
 			log.Fatalf("create device: %v", err)
 		}
-		fmt.Printf("device_id: %s\nname: %s\ntoken: %s\n", d.ID, d.Name, token)
-		fmt.Println("Token is shown once; store it on the client securely.")
+		fmt.Printf("device_id: %s\nname: %s\nenrollment_token: %s\n", d.ID, d.Name, token)
+		fmt.Println("Fill the enrollment token into the client wizard; the client generates its own key pair.")
 	case "list":
 		fs := flag.NewFlagSet("device list", flag.ExitOnError)
 		dataDir := fs.String("data", "./data", "data directory")
@@ -241,7 +241,11 @@ func runDevice(args []string) {
 			if d.RevokedAt != nil {
 				state = "revoked"
 			}
-			fmt.Printf("%s\t%s\t%s\n", d.ID, d.Name, state)
+			enrolled := "no"
+			if d.PublicKey != nil {
+				enrolled = "yes"
+			}
+			fmt.Printf("%s\t%s\t%s\tenrolled=%s\n", d.ID, d.Name, state, enrolled)
 		}
 	case "revoke":
 		fs := flag.NewFlagSet("device revoke", flag.ExitOnError)

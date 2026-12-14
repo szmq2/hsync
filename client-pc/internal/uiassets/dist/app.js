@@ -185,7 +185,7 @@ function overallState(st) {
   if (!st.running) {
     if (st.starting) return { text: "连接中", cls: "warn", dot: "warn", hint: "正在验证服务器与同步集…" };
     if (!sets.length) return { text: "未配置", cls: "warn", dot: "warn", hint: "请在“同步集”中添加已授权目录" };
-    if (st.lastError) return { text: "连接失败", cls: "err", dot: "err", hint: "请检查服务器与 token" };
+    if (st.lastError) return { text: "连接失败", cls: "err", dot: "err", hint: "请检查服务器地址与设备注册令牌" };
     return { text: "未运行", cls: "warn", dot: "warn", hint: "同步引擎尚未启动" };
   }
   if (st.paused) return { text: "已暂停", cls: "warn", dot: "warn", hint: "恢复后将继续同步" };
@@ -610,7 +610,7 @@ function renderWizardSets(info) {
   const box = $("wizSets");
   const sets = info.syncSets || [];
   if (!sets.length) {
-    box.innerHTML = '<div class="empty">该 token 没有已授权的同步集，请先在服务端 grant</div>';
+    box.innerHTML = '<div class="empty">该设备没有已授权的同步集，请先在服务端 grant</div>';
     return;
   }
   box.innerHTML = sets.map((s) => {
@@ -653,7 +653,7 @@ async function connectServer() {
   try {
     conn = await svc().CheckConnection(serverUrl, token);
     if (!(conn.syncSets || []).length) {
-      showWizError("该 token 没有已授权的同步集，请先在服务端对该设备执行 sync-set grant，然后重新测试连接");
+      showWizError("该设备没有已授权的同步集，请先在服务端对该设备执行 sync-set grant，然后重新测试连接");
       return;
     }
     renderWizardSets(conn);
@@ -758,7 +758,7 @@ function bindUI() {
       $("wizToken").value = String(reader.result || "").trim();
       $("wizImportHint").textContent = "已导入 " + file.name;
     };
-    reader.onerror = () => toast("读取 token 文件失败");
+    reader.onerror = () => toast("读取注册令牌文件失败");
     reader.readAsText(file);
   };
   document.addEventListener("keydown", (ev) => {

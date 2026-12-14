@@ -17,6 +17,7 @@ type deviceItem struct {
 	LastSeenAt *int64 `json:"last_seen_at"`
 	RevokedAt  *int64 `json:"revoked_at"`
 	Online     bool   `json:"online"`
+	Enrolled   bool   `json:"enrolled"`
 }
 
 func newDeviceItem(d store.Device, now int64) deviceItem {
@@ -29,6 +30,7 @@ func newDeviceItem(d store.Device, now int64) deviceItem {
 		LastSeenAt: d.LastSeenAt,
 		RevokedAt:  d.RevokedAt,
 		Online:     online,
+		Enrolled:   d.PublicKey != nil,
 	}
 }
 

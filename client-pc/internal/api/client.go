@@ -4,6 +4,7 @@ package api
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,24 +19,27 @@ import (
 
 // Client talks to one hsync server.
 type Client struct {
-	BaseURL string // e.g. http://127.0.0.1:18080, without /api/v1
-	Token   string
-	HTTP    *http.Client
+	BaseURL  string // e.g. http://127.0.0.1:18080, without /api/v1
+	DeviceID string
+	Key      *ecdsa.PrivateKey
+	HTTP     *http.Client
 	// UploadHTTP allows slow links to finish a chunk without the normal
 	// 60-second API timeout. Chunk progress is still bounded by the server's
 	// upload session expiry.
 	UploadHTTP *http.Client
 }
 
-// New validates the server URL and creates a client with a sane timeout.
-func New(baseURL, token string) (*Client, error) {
+// New validates the server URL and creates a client that signs every request
+// with the device key.
+func New(baseURL, deviceID string, key *ecdsa.PrivateKey) (*Client, error) {
 	normalized, err := ValidateServerURL(baseURL)
 	if err != nil {
 		return nil, err
 	}
 	return &Client{
 		BaseURL:    normalized,
-		Token:      token,
+		DeviceID:   deviceID,
+		Key:        key,
 		HTTP:       &http.Client{Timeout: 60 * time.Second},
 		UploadHTTP: &http.Client{Timeout: 10 * time.Minute},
 	}, nil
@@ -118,7 +122,9 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body io.Re
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Token)
+	if err := signRequest(req, c.DeviceID, c.Key); err != nil {
+		return nil, err
+	}
 	return req, nil
 }
 

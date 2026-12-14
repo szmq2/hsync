@@ -1,7 +1,6 @@
 package api
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"hsync/server/internal/apierr"
 	"hsync/server/internal/store"
@@ -25,37 +25,39 @@ type Options struct {
 
 // API implements the hsync REST and WebSocket surface.
 type API struct {
-	store *store.Store
-	hub   *Hub
-	opts  Options
+	store  *store.Store
+	hub    *Hub
+	opts   Options
+	replay *replayGuard
 }
 
 type deviceContextKey struct{}
 
 // NewRouter builds the HTTP handler.
 func NewRouter(st *store.Store, hub *Hub, opts Options) http.Handler {
-	a := &API{store: st, hub: hub, opts: opts}
+	a := &API{store: st, hub: hub, opts: opts, replay: newReplayGuard()}
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /healthz", a.health)
-	mux.Handle("GET /api/v1/me", a.auth(http.HandlerFunc(a.me)))
-	mux.Handle("GET /api/v1/sync-sets", a.auth(http.HandlerFunc(a.listSyncSets)))
-	mux.Handle("GET /api/v1/sync-sets/{sync_set_id}", a.auth(http.HandlerFunc(a.getSyncSet)))
-	mux.Handle("GET /api/v1/sync-sets/{sync_set_id}/manifest", a.auth(http.HandlerFunc(a.manifest)))
-	mux.Handle("GET /api/v1/sync-sets/{sync_set_id}/changes", a.auth(http.HandlerFunc(a.changes)))
-	mux.Handle("POST /api/v1/sync-sets/{sync_set_id}/cursor", a.auth(http.HandlerFunc(a.reportCursor)))
-	mux.Handle("POST /api/v1/sync-sets/{sync_set_id}/uploads", a.auth(http.HandlerFunc(a.createUpload)))
-	mux.Handle("GET /api/v1/sync-sets/{sync_set_id}/files/{file_id}/versions/{version}", a.auth(http.HandlerFunc(a.download)))
-	mux.Handle("POST /api/v1/sync-sets/{sync_set_id}/entries/mkdir", a.auth(http.HandlerFunc(a.mkdir)))
-	mux.Handle("POST /api/v1/sync-sets/{sync_set_id}/entries/delete", a.auth(http.HandlerFunc(a.deleteEntries)))
-	mux.Handle("GET /api/v1/uploads/{upload_id}", a.auth(http.HandlerFunc(a.getUpload)))
-	mux.Handle("DELETE /api/v1/uploads/{upload_id}", a.auth(http.HandlerFunc(a.cancelUpload)))
-	mux.Handle("PUT /api/v1/uploads/{upload_id}/parts/{part_index}", a.auth(http.HandlerFunc(a.putUploadPart)))
-	mux.Handle("POST /api/v1/uploads/{upload_id}/complete", a.auth(http.HandlerFunc(a.completeUpload)))
-	mux.Handle("GET /api/v1/trash", a.auth(http.HandlerFunc(a.listTrash)))
-	mux.Handle("POST /api/v1/trash/{trash_id}/restore", a.auth(http.HandlerFunc(a.restoreTrash)))
-	mux.Handle("DELETE /api/v1/trash/{trash_id}", a.auth(http.HandlerFunc(a.purgeTrash)))
-	mux.Handle("GET /api/v1/ws", a.auth(http.HandlerFunc(a.websocket)))
+	mux.Handle("POST /api/v1/devices/enroll", a.tokenAuth(http.HandlerFunc(a.enroll)))
+	mux.Handle("GET /api/v1/me", a.signed(http.HandlerFunc(a.me)))
+	mux.Handle("GET /api/v1/sync-sets", a.signed(http.HandlerFunc(a.listSyncSets)))
+	mux.Handle("GET /api/v1/sync-sets/{sync_set_id}", a.signed(http.HandlerFunc(a.getSyncSet)))
+	mux.Handle("GET /api/v1/sync-sets/{sync_set_id}/manifest", a.signed(http.HandlerFunc(a.manifest)))
+	mux.Handle("GET /api/v1/sync-sets/{sync_set_id}/changes", a.signed(http.HandlerFunc(a.changes)))
+	mux.Handle("POST /api/v1/sync-sets/{sync_set_id}/cursor", a.signed(http.HandlerFunc(a.reportCursor)))
+	mux.Handle("POST /api/v1/sync-sets/{sync_set_id}/uploads", a.signed(http.HandlerFunc(a.createUpload)))
+	mux.Handle("GET /api/v1/sync-sets/{sync_set_id}/files/{file_id}/versions/{version}", a.signed(http.HandlerFunc(a.download)))
+	mux.Handle("POST /api/v1/sync-sets/{sync_set_id}/entries/mkdir", a.signed(http.HandlerFunc(a.mkdir)))
+	mux.Handle("POST /api/v1/sync-sets/{sync_set_id}/entries/delete", a.signed(http.HandlerFunc(a.deleteEntries)))
+	mux.Handle("GET /api/v1/uploads/{upload_id}", a.signed(http.HandlerFunc(a.getUpload)))
+	mux.Handle("DELETE /api/v1/uploads/{upload_id}", a.signed(http.HandlerFunc(a.cancelUpload)))
+	mux.Handle("PUT /api/v1/uploads/{upload_id}/parts/{part_index}", a.signed(http.HandlerFunc(a.putUploadPart)))
+	mux.Handle("POST /api/v1/uploads/{upload_id}/complete", a.signed(http.HandlerFunc(a.completeUpload)))
+	mux.Handle("GET /api/v1/trash", a.signed(http.HandlerFunc(a.listTrash)))
+	mux.Handle("POST /api/v1/trash/{trash_id}/restore", a.signed(http.HandlerFunc(a.restoreTrash)))
+	mux.Handle("DELETE /api/v1/trash/{trash_id}", a.signed(http.HandlerFunc(a.purgeTrash)))
+	mux.Handle("GET /api/v1/ws", a.signed(http.HandlerFunc(a.websocket)))
 
 	return recoverer(mux)
 }
@@ -72,21 +74,30 @@ func recoverer(next http.Handler) http.Handler {
 	})
 }
 
-func (a *API) auth(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token, ok := bearerToken(r)
-		if !ok {
-			writeError(w, apierr.Unauthorized("unauthorized", "missing bearer token"))
-			return
-		}
-		device, err := a.store.GetDeviceByToken(r.Context(), token)
-		if err != nil {
-			writeError(w, err)
-			return
-		}
-		a.store.TouchDevice(r.Context(), device.ID)
-		ctx := context.WithValue(r.Context(), deviceContextKey{}, device)
-		next.ServeHTTP(w, r.WithContext(ctx))
+// enroll binds the client's public key to the device identified by its
+// one-time enrollment token. Repeating the same key is idempotent.
+func (a *API) enroll(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PublicKey string `json:"public_key"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, err)
+		return
+	}
+	key := strings.TrimSpace(req.PublicKey)
+	if _, err := parseDevicePublicKey(key); err != nil {
+		writeError(w, apierr.BadRequest(err.Error()))
+		return
+	}
+	device := deviceFrom(r)
+	if err := a.store.EnrollDeviceKey(r.Context(), device.ID, key); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"device":      device,
+		"enrolled":    true,
+		"server_time": time.Now().Unix(),
 	})
 }
 
