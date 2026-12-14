@@ -111,6 +111,33 @@ func (s *Store) RevokeDevice(ctx context.Context, name string) error {
 	return nil
 }
 
+// DeleteDevice permanently removes a revoked device. Its sync set grants and
+// in-flight uploads are deleted by foreign-key cascades; change/trash history
+// keeps its rows with device_id set to NULL.
+func (s *Store) DeleteDevice(ctx context.Context, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("device name must not be empty")
+	}
+	d, err := s.GetDeviceByName(ctx, name)
+	if err != nil {
+		return err
+	}
+	if d.RevokedAt == nil {
+		return fmt.Errorf("device %q is not revoked; run device revoke first", name)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM devices WHERE id = ? AND revoked_at IS NOT NULL`, d.ID)
+	if err != nil {
+		return fmt.Errorf("delete device: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return apierr.NotFound("device not found")
+	}
+	return nil
+}
+
 // TouchDevice updates last_seen_at at most once every five minutes.
 func (s *Store) TouchDevice(ctx context.Context, id string) {
 	now := nowMs()

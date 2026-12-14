@@ -21,6 +21,10 @@ type Client struct {
 	BaseURL string // e.g. http://127.0.0.1:18080, without /api/v1
 	Token   string
 	HTTP    *http.Client
+	// UploadHTTP allows slow links to finish a chunk without the normal
+	// 60-second API timeout. Chunk progress is still bounded by the server's
+	// upload session expiry.
+	UploadHTTP *http.Client
 }
 
 // New validates the server URL and creates a client with a sane timeout.
@@ -30,9 +34,10 @@ func New(baseURL, token string) (*Client, error) {
 		return nil, err
 	}
 	return &Client{
-		BaseURL: normalized,
-		Token:   token,
-		HTTP:    &http.Client{Timeout: 60 * time.Second},
+		BaseURL:    normalized,
+		Token:      token,
+		HTTP:       &http.Client{Timeout: 60 * time.Second},
+		UploadHTTP: &http.Client{Timeout: 10 * time.Minute},
 	}, nil
 }
 
@@ -118,7 +123,14 @@ func (c *Client) newRequest(ctx context.Context, method, path string, body io.Re
 }
 
 func (c *Client) do(req *http.Request, out any) error {
-	resp, err := c.HTTP.Do(req)
+	return c.doWith(c.HTTP, req, out)
+}
+
+func (c *Client) doWith(client *http.Client, req *http.Request, out any) error {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -363,7 +375,7 @@ func (c *Client) PutPart(ctx context.Context, uploadID string, index int, data [
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.Header.Set("X-Chunk-SHA256", sha256Hex)
-	return c.do(req, nil)
+	return c.doWith(c.UploadHTTP, req, nil)
 }
 
 func (c *Client) CompleteUpload(ctx context.Context, uploadID, contentHash string) (*FileEntry, error) {

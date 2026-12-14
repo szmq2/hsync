@@ -135,6 +135,20 @@ function toast(message, isError) {
   toastTimer = setTimeout(() => { el.toast.hidden = true; }, 3200);
 }
 
+async function ensureCSRF() {
+  if (state.csrf) return;
+  try {
+    const res = await fetch('/admin/api/session', { credentials: 'same-origin', cache: 'no-store' });
+    if (res.ok) {
+      const data = await res.json();
+      if (data.authenticated && data.csrf_token) state.csrf = data.csrf_token;
+    }
+  } catch (_) {
+    // fall through to the explicit error below
+  }
+  if (!state.csrf) throw new Error('会话已失效，请重新登录');
+}
+
 async function api(path, options) {
   const opts = Object.assign({}, options || {});
   const headers = Object.assign({}, opts.headers || {});
@@ -143,13 +157,40 @@ async function api(path, options) {
     opts.body = JSON.stringify(opts.body);
   }
   const method = (opts.method || 'GET').toUpperCase();
-  if (method !== 'GET' && method !== 'HEAD') {
+  // The login endpoint must work before a session exists, so it never waits for
+  // a CSRF token that can only be obtained from an authenticated session.
+  const needsCSRF = method !== 'GET' && method !== 'HEAD' && path !== '/admin/api/login';
+  if (needsCSRF) {
+    await ensureCSRF();
     headers['X-CSRF-Token'] = state.csrf;
   }
   opts.headers = headers;
   opts.credentials = 'same-origin';
   opts.cache = 'no-store';
-  const res = await fetch(path, opts);
+  let res = await fetch(path, opts);
+  if (res.status === 403 && method !== 'GET' && method !== 'HEAD') {
+    let code = '';
+    try {
+      const payload = await res.clone().json();
+      if (payload && payload.error) code = payload.error.code;
+    } catch (_) {
+      // non-JSON error body
+    }
+    if (code === 'csrf_failed') {
+      // The token can go stale (for example after a server restart or a slow
+      // tab). Refresh it from the session endpoint and retry exactly once.
+      state.csrf = '';
+      try {
+        await ensureCSRF();
+      } catch (_) {
+        // reported below as the original 403
+      }
+      if (state.csrf) {
+        opts.headers['X-CSRF-Token'] = state.csrf;
+        res = await fetch(path, opts);
+      }
+    }
+  }
   if (res.status === 401) {
     showLogin();
     throw new Error('登录已失效，请重新登录');
@@ -395,6 +436,16 @@ async function renderDevices() {
       '<th>ID</th><th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
 
+function showSyncSetError(message, input) {
+  const box = document.getElementById('syncset-error');
+  if (box) {
+    box.textContent = message;
+    box.hidden = false;
+  }
+  if (input) input.focus();
+  toast(message, true);
+}
+
 async function renderSyncSets() {
   const sets = await loadSyncSets(true);
   let grantsHTML = '';
@@ -426,15 +477,16 @@ async function renderSyncSets() {
   el.content.innerHTML =
     '<div class="panel">' +
       '<div class="panel-head"><h2>创建同步集</h2></div>' +
-      '<form id="syncset-form" class="form-row">' +
-        '<div class="field"><label>ID</label><input name="id" required maxlength="64" placeholder="photos" pattern="[a-z0-9][a-z0-9_\\-]{0,63}"></div>' +
+      '<form id="syncset-form" class="form-row" novalidate>' +
+        '<div class="field"><label>ID</label><input name="id" required maxlength="64" placeholder="photos"></div>' +
         '<div class="field"><label>名称</label><input name="name" required maxlength="128" placeholder="Photos"></div>' +
         '<div class="field grow"><label>Root（相对 data/files）</label><input name="root" placeholder="photos，留空表示整个 data/files"></div>' +
         '<div class="field"><label>模式</label><select name="mode">' + modeOptions('bidirectional') + '</select></div>' +
         '<div class="field"><label>删除确认阈值</label><input name="threshold" type="number" min="0" value="20"></div>' +
         '<button type="submit" class="primary">创建</button>' +
       '</form>' +
-      '<p class="hint">Root 必须位于 data/files 内，且不能与已有同步集重叠。</p>' +
+      '<p id="syncset-error" class="error" hidden></p>' +
+      '<p class="hint">ID 仅限小写字母、数字、下划线和短横线。Root 必须位于 data/files 内，且不能与已有同步集重叠。</p>' +
     '</div>' +
     '<div class="panel"><div class="panel-head"><h2>同步集（' + sets.length + '）</h2>' +
       '<button type="button" class="small" data-action="reload">刷新</button></div>' +
@@ -802,9 +854,11 @@ el.content.addEventListener('change', async (ev) => {
 
 el.content.addEventListener('submit', async (ev) => {
   const form = ev.target;
+  // A control named "id" shadows form.id in the DOM, so read the attribute.
+  const formID = form.getAttribute('id');
   ev.preventDefault();
   try {
-    if (form.id === 'device-form') {
+    if (formID === 'device-form') {
       const name = form.querySelector('input[name="name"]').value.trim();
       const data = await api('/admin/api/devices', { method: 'POST', body: { name } });
       openModal('设备已创建：' + data.device.name,
@@ -814,22 +868,67 @@ el.content.addEventListener('submit', async (ev) => {
       form.reset();
       toast('设备已创建');
       await render();
-    } else if (form.id === 'syncset-form') {
-      const threshold = Number(form.querySelector('input[name="threshold"]').value || '20');
-      await api('/admin/api/sync-sets', {
-        method: 'POST',
-        body: {
-          id: form.querySelector('input[name="id"]').value.trim(),
-          name: form.querySelector('input[name="name"]').value.trim(),
-          root: form.querySelector('input[name="root"]').value.trim(),
-          mode: form.querySelector('select[name="mode"]').value,
-          delete_threshold: threshold,
-        },
-      });
-      toast('同步集已创建');
-      await loadSyncSets(true);
-      await render();
-    } else if (form.id === 'grants-form') {
+    } else if (formID === 'syncset-form') {
+      const idInput = form.querySelector('input[name="id"]');
+      const nameInput = form.querySelector('input[name="name"]');
+      const id = idInput.value.trim();
+      const name = nameInput.value.trim();
+      const root = form.querySelector('input[name="root"]').value.trim();
+      const thresholdRaw = form.querySelector('input[name="threshold"]').value.trim();
+      const threshold = thresholdRaw === '' ? 20 : Number(thresholdRaw);
+      const errorBox = document.getElementById('syncset-error');
+      if (errorBox) {
+        errorBox.hidden = true;
+        errorBox.textContent = '';
+      }
+      if (!id) {
+        showSyncSetError('请填写同步集 ID', idInput);
+        return;
+      }
+      if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(id)) {
+        showSyncSetError('ID 只能包含小写字母、数字、下划线和短横线，且以字母或数字开头（最长 64 字符）', idInput);
+        return;
+      }
+      if (!name) {
+        showSyncSetError('请填写同步集名称', nameInput);
+        return;
+      }
+      if (name.length > 128) {
+        showSyncSetError('同步集名称过长（最多 128 字符）', nameInput);
+        return;
+      }
+      if (!Number.isFinite(threshold) || threshold < 0) {
+        showSyncSetError('删除确认阈值必须是不小于 0 的数字');
+        return;
+      }
+      const button = form.querySelector('button[type="submit"]');
+      if (button) {
+        button.disabled = true;
+        button.textContent = '创建中…';
+      }
+      try {
+        await api('/admin/api/sync-sets', {
+          method: 'POST',
+          body: {
+            id,
+            name,
+            root,
+            mode: form.querySelector('select[name="mode"]').value,
+            delete_threshold: threshold,
+          },
+        });
+        toast('同步集已创建：' + id);
+        await loadSyncSets(true);
+        await render();
+      } finally {
+        const currentForm = document.getElementById('syncset-form');
+        const currentButton = currentForm && currentForm.querySelector('button[type="submit"]');
+        if (currentButton) {
+          currentButton.disabled = false;
+          currentButton.textContent = '创建';
+        }
+      }
+    } else if (formID === 'grants-form') {
       const syncSetID = form.dataset.set;
       const grant = [];
       const revoke = [];
@@ -852,6 +951,13 @@ el.content.addEventListener('submit', async (ev) => {
     }
   } catch (err) {
     toast(err.message, true);
+    if (formID === 'syncset-form') {
+      const box = document.getElementById('syncset-error');
+      if (box) {
+        box.textContent = err.message;
+        box.hidden = false;
+      }
+    }
   }
 });
 

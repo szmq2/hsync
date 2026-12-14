@@ -127,7 +127,7 @@ func (h *Handler) gate(next http.Handler) http.Handler {
 		if hash == "" {
 			if strings.HasPrefix(r.URL.Path, "/admin/api/") {
 				writeError(w, apierr.New(503, "admin_not_configured",
-					"管理员密码未设置，请在服务器上运行: hsync-server admin set-password"))
+					"管理员密码未设置，请在服务器上运行: hs admin set-password"))
 				return
 			}
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -136,7 +136,7 @@ func (h *Handler) gate(next http.Handler) http.Handler {
 <title>hsync 管理后台</title>
 <h1>管理后台未启用</h1>
 <p>尚未设置管理员密码。请在服务器上执行：</p>
-<pre>hsync-server admin set-password --data &lt;数据目录&gt;</pre>
+<pre>hs admin set-password --data &lt;数据目录&gt;</pre>
 <p>设置完成后刷新本页。</p>
 </html>`)
 			return

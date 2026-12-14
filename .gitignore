@@ -1,10 +1,10 @@
 # Go build output
-/server/hsync-server
-/server/hsync-server.exe
+/server/hs
+/server/hs.exe
 /server/bin/
 /client-pc/hsync
 /client-pc/hsync.exe
-hsync-server.exe
+hs.exe
 *.test
 *.out
 
@@ -32,6 +32,7 @@ client.toml
 
 # IDE / agent metadata
 .trae/
+.trae-html-share-packages/
 
 # OS
 .DS_Store

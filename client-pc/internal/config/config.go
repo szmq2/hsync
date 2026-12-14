@@ -95,6 +95,9 @@ func Load(path string) (*Config, error) {
 	if cfg.Client.Workers <= 0 {
 		cfg.Client.Workers = 4
 	}
+	if cfg.Client.Workers > 16 {
+		cfg.Client.Workers = 16
+	}
 	if cfg.Client.RescanIntervalSec <= 0 {
 		cfg.Client.RescanIntervalSec = 300
 	}

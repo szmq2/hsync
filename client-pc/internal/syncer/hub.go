@@ -53,11 +53,12 @@ type SyncSetStatus struct {
 
 // Snapshot is an immutable view of the engine status.
 type Snapshot struct {
-	Paused     bool            `json:"paused"`
-	Sets       []SyncSetStatus `json:"sets"`
-	Transfers  []Transfer      `json:"transfers"`
-	Activities []Activity      `json:"activities"`
-	Conflicts  []Conflict      `json:"conflicts"`
+	Paused         bool            `json:"paused"`
+	Sets           []SyncSetStatus `json:"sets"`
+	Transfers      []Transfer      `json:"transfers"`
+	PendingUploads int             `json:"pendingUploads"`
+	Activities     []Activity      `json:"activities"`
+	Conflicts      []Conflict      `json:"conflicts"`
 }
 
 // Hub collects runtime status for the desktop UI. All methods are safe for
@@ -68,6 +69,7 @@ type Hub struct {
 	sets       map[string]*SyncSetStatus
 	order      []string
 	transfers  map[string]*Transfer
+	pending    map[string]int
 	activities []Activity
 	conflicts  []Conflict
 	conflictOf map[string]bool
@@ -77,6 +79,7 @@ func newHub() *Hub {
 	return &Hub{
 		sets:       map[string]*SyncSetStatus{},
 		transfers:  map[string]*Transfer{},
+		pending:    map[string]int{},
 		conflictOf: map[string]bool{},
 	}
 }
@@ -118,6 +121,28 @@ func (h *Hub) MarkSynced(id string) {
 		set.State = "idle"
 		set.LastError = ""
 		set.LastSync = time.Now()
+	}
+}
+
+// SetPendingUploads records how many upload jobs for a sync set are not finished.
+func (h *Hub) SetPendingUploads(id string, n int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if n <= 0 {
+		delete(h.pending, id)
+		return
+	}
+	h.pending[id] = n
+}
+
+// DecPendingUpload marks one queued upload job as finished.
+func (h *Hub) DecPendingUpload(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if n := h.pending[id]; n > 1 {
+		h.pending[id] = n - 1
+	} else {
+		delete(h.pending, id)
 	}
 }
 
@@ -222,6 +247,9 @@ func (h *Hub) Snapshot() Snapshot {
 	}
 	for _, t := range h.transfers {
 		out.Transfers = append(out.Transfers, *t)
+	}
+	for _, n := range h.pending {
+		out.PendingUploads += n
 	}
 	sort.Slice(out.Transfers, func(i, j int) bool {
 		if out.Transfers[i].StartedAt.Equal(out.Transfers[j].StartedAt) {

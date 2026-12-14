@@ -138,6 +138,13 @@
           </div>
           <div class="setting-row">
             <div>
+              <div class="setting-title">并发上传数</div>
+              <div class="setting-desc">同时上传的文件数，1 为串行，默认 4（范围 1–16）</div>
+            </div>
+            <input class="num-input" id="workersInput" type="number" min="1" max="16" step="1" value="4" />
+          </div>
+          <div class="setting-row">
+            <div>
               <div class="setting-title">手动重新扫描</div>
               <div class="setting-desc">立即扫描本地目录并与服务器比对</div>
             </div>
@@ -218,6 +225,10 @@
         </div>
         <p class="muted small">勾选要同步的目录，并为每个目录选择本地位置。</p>
         <div class="wiz-sets" id="wizSets"></div>
+        <label class="field">
+          <span>并发上传数</span>
+          <input id="wizWorkers" type="number" min="1" max="16" step="1" value="4" />
+        </label>
         <div class="form-error hidden" id="wizError2"></div>
         <div class="wiz-foot">
           <button class="btn" id="btnBackWizard">上一步</button>

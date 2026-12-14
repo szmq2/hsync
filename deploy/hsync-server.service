@@ -9,7 +9,7 @@ User=hsync
 Group=hsync
 StateDirectory=hsync
 ConfigurationDirectory=hsync
-ExecStart=/usr/local/bin/hsync-server serve \
+ExecStart=/usr/local/bin/hs serve \
   --addr 0.0.0.0:8443 \
   --cert /etc/hsync/tls/cert.pem \
   --key /etc/hsync/tls/key.pem \

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"hsync/client-pc/internal/api"
@@ -46,33 +47,112 @@ func newUUID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// uploadFile uploads one local file using chunked resumable upload. On
-// version/path conflicts it returns typed errors handled by the caller.
-func (s *Syncer) uploadFile(ctx context.Context, st *state.State, rel string, baseVersion int64) (*api.FileEntry, error) {
+// uploadTarget is one local file ready to be uploaded.
+type uploadTarget struct {
+	rel         string
+	baseVersion int64
+	size        int64
+	mtime       int64
+	hash        string
+}
+
+// uploadJob is a planned upload executed by one worker.
+type uploadJob struct {
+	target  uploadTarget
+	pending *state.UploadProgress
+}
+
+type uploadResult struct {
+	job   *uploadJob
+	entry *api.FileEntry
+	err   error
+}
+
+func (s *Syncer) prepareUpload(rel string, baseVersion int64) (uploadTarget, error) {
 	if err := pathutil.ValidateRelative(rel); err != nil {
-		return nil, fmt.Errorf("unsafe path %q: %w", rel, err)
+		return uploadTarget{}, fmt.Errorf("unsafe path %q: %w", rel, err)
 	}
 	exists, isDir, size, mtime, err := s.stat(rel)
 	if err != nil {
-		return nil, err
+		return uploadTarget{}, err
 	}
 	if !exists || isDir {
-		return nil, fmt.Errorf("%s is not a regular file", rel)
+		return uploadTarget{}, fmt.Errorf("%s is not a regular file", rel)
 	}
 	hash, err := s.hash(rel)
 	if err != nil {
+		return uploadTarget{}, err
+	}
+	return uploadTarget{rel: rel, baseVersion: baseVersion, size: size, mtime: mtime, hash: hash}, nil
+}
+
+func cloneUploadProgress(p *state.UploadProgress) *state.UploadProgress {
+	if p == nil {
+		return nil
+	}
+	cp := *p
+	cp.Received = append([]int(nil), p.Received...)
+	return &cp
+}
+
+// uploadFile uploads one local file using chunked resumable upload. On
+// version/path conflicts it returns typed errors handled by the caller.
+func (s *Syncer) uploadFile(ctx context.Context, st *state.State, rel string, baseVersion int64) (*api.FileEntry, error) {
+	target, err := s.prepareUpload(rel, baseVersion)
+	if err != nil {
 		return nil, err
 	}
-	chunkSize := s.eng.chunk
-	s.eng.hub.BeginTransfer(s.ss.ID, "upload", rel, size)
-	defer s.eng.hub.EndTransfer(s.ss.ID, "upload", rel)
-
 	var pending *state.UploadProgress
 	if p := st.Uploads[rel]; p != nil &&
-		p.Size == size && p.Mtime == mtime && p.Hash == hash &&
-		p.BaseVersion == baseVersion && p.ChunkSize == chunkSize {
-		pending = p
+		p.Size == target.size && p.Mtime == target.mtime && p.Hash == target.hash &&
+		p.BaseVersion == target.baseVersion && p.ChunkSize == s.eng.chunk {
+		pending = cloneUploadProgress(p)
 	}
+	entry, err := s.runUpload(ctx, target, pending,
+		func(p *state.UploadProgress) {
+			s.stateMu.Lock()
+			st.Uploads[rel] = cloneUploadProgress(p)
+			saveErr := s.eng.state.Save(st)
+			s.stateMu.Unlock()
+			if saveErr != nil {
+				s.eng.logf("[%s] save state: %v", s.ss.ID, saveErr)
+			}
+		},
+		func() {
+			s.stateMu.Lock()
+			delete(st.Uploads, rel)
+			saveErr := s.eng.state.Save(st)
+			s.stateMu.Unlock()
+			if saveErr != nil {
+				s.eng.logf("[%s] save state: %v", s.ss.ID, saveErr)
+			}
+		},
+	)
+	if err != nil {
+		return nil, err
+	}
+	if entry == nil {
+		return nil, fmt.Errorf("complete upload returned no file entry")
+	}
+	s.stateMu.Lock()
+	delete(st.Uploads, rel)
+	s.setUploaded(st, rel, *entry, target.size, target.mtime, target.hash)
+	saveErr := s.eng.state.Save(st)
+	s.stateMu.Unlock()
+	if saveErr != nil {
+		s.eng.logf("[%s] save state: %v", s.ss.ID, saveErr)
+	}
+	s.eng.hub.CountUpload(s.ss.ID, target.size)
+	s.logf("[%s] uploaded %s (v%d, %d bytes)", s.ss.ID, rel, entry.Version, target.size)
+	return entry, nil
+}
+
+// runUpload performs the retryable upload protocol without touching the shared
+// state map. Persistence is delegated to the callbacks, which lets callers run
+// several files concurrently while keeping state writes serialized.
+func (s *Syncer) runUpload(ctx context.Context, target uploadTarget, pending *state.UploadProgress, persist func(*state.UploadProgress), clear func()) (*api.FileEntry, error) {
+	s.eng.hub.BeginTransfer(s.ss.ID, "upload", target.rel, target.size)
+	defer s.eng.hub.EndTransfer(s.ss.ID, "upload", target.rel)
 
 	for attempt := 0; attempt < 3; attempt++ {
 		var session *api.UploadSession
@@ -81,52 +161,53 @@ func (s *Syncer) uploadFile(ctx context.Context, st *state.State, rel string, ba
 			if getErr == nil && cur.Status == "open" {
 				session = cur
 			} else if getErr == nil && cur.Status == "completed" && cur.File != nil {
-				delete(st.Uploads, rel)
-				s.setUploaded(st, rel, *cur.File, size, mtime, hash)
-				s.eng.hub.CountUpload(s.ss.ID, size)
+				clear()
 				return cur.File, nil
 			}
 		}
 		if session == nil {
 			pending = &state.UploadProgress{
-				UploadID: newUUID(), Path: rel, BaseVersion: baseVersion,
-				Size: size, Mtime: mtime, Hash: hash, ChunkSize: chunkSize,
+				UploadID: newUUID(), Path: target.rel, BaseVersion: target.baseVersion,
+				Size: target.size, Mtime: target.mtime, Hash: target.hash, ChunkSize: s.eng.chunk,
 			}
-			session, err = s.eng.api.CreateUpload(ctx, s.ss.ID, api.UploadCreateRequest{
-				UploadID: pending.UploadID, Path: rel, BaseVersion: baseVersion,
-				Size: size, Mtime: mtime, ChunkSize: chunkSize, ContentHash: hash,
+			created, err := s.eng.api.CreateUpload(ctx, s.ss.ID, api.UploadCreateRequest{
+				UploadID: pending.UploadID, Path: target.rel, BaseVersion: target.baseVersion,
+				Size: target.size, Mtime: target.mtime, ChunkSize: s.eng.chunk, ContentHash: target.hash,
 			})
 			if err != nil {
 				return nil, s.mapUploadError(err)
 			}
+			session = created
 			pending.Received = append([]int(nil), session.ReceivedParts...)
-			st.Uploads[rel] = pending
-			s.save(st)
+			persist(pending)
 		}
 
 		received := map[int]bool{}
 		for _, i := range session.ReceivedParts {
 			received[i] = true
 		}
-		if err := s.uploadParts(ctx, st, rel, session, received); err != nil {
+		if err := s.uploadParts(ctx, session, received, func(i int) {
+			pending.Received = append(pending.Received, i)
+			persist(pending)
+		}); err != nil {
 			if api.IsCode(err, "upload_expired") || api.IsCode(err, "upload_aborted") {
-				delete(st.Uploads, rel)
+				clear()
 				pending = nil
 				continue
 			}
 			return nil, s.mapUploadError(err)
 		}
 
-		entry, err := s.eng.api.CompleteUpload(ctx, session.UploadID, hash)
+		entry, err := s.eng.api.CompleteUpload(ctx, session.UploadID, target.hash)
 		if err != nil {
 			mapped := s.mapUploadError(err)
 			var vc *versionConflictError
 			if errors.As(mapped, &vc) {
-				delete(st.Uploads, rel)
+				clear()
 				return nil, mapped
 			}
 			if api.IsCode(err, "upload_expired") || api.IsCode(err, "hash_mismatch") || api.IsCode(err, "upload_incomplete") {
-				delete(st.Uploads, rel)
+				clear()
 				pending = nil
 				if api.IsCode(err, "hash_mismatch") {
 					return nil, err
@@ -138,14 +219,119 @@ func (s *Syncer) uploadFile(ctx context.Context, st *state.State, rel string, ba
 		if entry == nil {
 			return nil, fmt.Errorf("complete upload returned no file entry")
 		}
-		delete(st.Uploads, rel)
-		s.setUploaded(st, rel, *entry, size, mtime, hash)
-		s.save(st)
-		s.eng.hub.CountUpload(s.ss.ID, size)
-		s.logf("[%s] uploaded %s (v%d, %d bytes)", s.ss.ID, rel, entry.Version, size)
+		clear()
 		return entry, nil
 	}
-	return nil, fmt.Errorf("upload %s failed after retries", rel)
+	return nil, fmt.Errorf("upload %s failed after retries", target.rel)
+}
+
+// uploadJobs uploads planned files with at most the configured number of
+// concurrent workers. State entries are committed only after all workers stop,
+// while resumable upload progress is persisted under stateMu.
+func (s *Syncer) uploadJobs(ctx context.Context, st *state.State, jobs []*uploadJob) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	workers := s.eng.workers
+	if workers < 1 {
+		workers = 1
+	}
+	s.eng.hub.SetPendingUploads(s.ss.ID, len(jobs))
+	defer s.eng.hub.SetPendingUploads(s.ss.ID, 0)
+
+	ch := make(chan *uploadJob, len(jobs))
+	for _, job := range jobs {
+		ch <- job
+	}
+	close(ch)
+
+	results := make(chan uploadResult, len(jobs))
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range ch {
+				results <- s.runUploadJob(ctx, st, job)
+				s.eng.hub.DecPendingUpload(s.ss.ID)
+			}
+		}()
+	}
+	wg.Wait()
+	close(results)
+
+	var conflicts []uploadResult
+	var firstErr error
+	for res := range results {
+		if res.err == nil {
+			s.stateMu.Lock()
+			delete(st.Uploads, res.job.target.rel)
+			s.setUploaded(st, res.job.target.rel, *res.entry, res.job.target.size, res.job.target.mtime, res.job.target.hash)
+			saveErr := s.eng.state.Save(st)
+			s.stateMu.Unlock()
+			if saveErr != nil {
+				s.eng.logf("[%s] save state: %v", s.ss.ID, saveErr)
+			}
+			s.eng.hub.CountUpload(s.ss.ID, res.job.target.size)
+			s.logf("[%s] uploaded %s (v%d, %d bytes)", s.ss.ID, res.job.target.rel, res.entry.Version, res.job.target.size)
+			continue
+		}
+		var vc *versionConflictError
+		var pc *pathConflictError
+		if errors.As(res.err, &vc) || errors.As(res.err, &pc) {
+			conflicts = append(conflicts, res)
+			continue
+		}
+		if firstErr == nil {
+			firstErr = res.err
+		}
+	}
+
+	for _, res := range conflicts {
+		rel := res.job.target.rel
+		var err error
+		var vc *versionConflictError
+		var pc *pathConflictError
+		if errors.As(res.err, &vc) {
+			err = s.resolveUploadConflict(ctx, st, rel, vc.current)
+		} else if errors.As(res.err, &pc) {
+			err = s.resolvePathConflict(ctx, st, rel, pc.current)
+		}
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (s *Syncer) runUploadJob(ctx context.Context, st *state.State, job *uploadJob) uploadResult {
+	rel := job.target.rel
+	persist := func(p *state.UploadProgress) {
+		s.stateMu.Lock()
+		st.Uploads[rel] = cloneUploadProgress(p)
+		saveErr := s.eng.state.Save(st)
+		s.stateMu.Unlock()
+		if saveErr != nil {
+			s.eng.logf("[%s] save state: %v", s.ss.ID, saveErr)
+		}
+	}
+	clear := func() {
+		s.stateMu.Lock()
+		delete(st.Uploads, rel)
+		saveErr := s.eng.state.Save(st)
+		s.stateMu.Unlock()
+		if saveErr != nil {
+			s.eng.logf("[%s] save state: %v", s.ss.ID, saveErr)
+		}
+	}
+	entry, err := s.runUpload(ctx, job.target, cloneUploadProgress(job.pending), persist, clear)
+	if err != nil {
+		return uploadResult{job: job, err: err}
+	}
+	if entry == nil {
+		return uploadResult{job: job, err: fmt.Errorf("complete upload returned no file entry")}
+	}
+	return uploadResult{job: job, entry: entry}
 }
 
 func (s *Syncer) setUploaded(st *state.State, rel string, e api.FileEntry, size, mtime int64, hash string) {
@@ -171,11 +357,11 @@ func (s *Syncer) mapUploadError(err error) error {
 	return err
 }
 
-func (s *Syncer) uploadParts(ctx context.Context, st *state.State, rel string, session *api.UploadSession, received map[int]bool) error {
+func (s *Syncer) uploadParts(ctx context.Context, session *api.UploadSession, received map[int]bool, onPart func(int)) error {
 	if session.Size <= 0 {
 		return nil
 	}
-	f, err := s.root.Open(rel)
+	f, err := s.root.Open(session.Path)
 	if err != nil {
 		return err
 	}
@@ -221,10 +407,7 @@ func (s *Syncer) uploadParts(ctx context.Context, st *state.State, rel string, s
 		received[i] = true
 		done += int64(n)
 		s.eng.hub.ProgressTransfer(s.ss.ID, "upload", session.Path, done, session.Size)
-		if p := st.Uploads[session.Path]; p != nil {
-			p.Received = append(p.Received, i)
-			s.save(st)
-		}
+		onPart(i)
 	}
 	return nil
 }

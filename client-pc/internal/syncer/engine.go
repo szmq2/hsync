@@ -34,6 +34,7 @@ type Engine struct {
 	syncers map[string]*Syncer
 	order   []string
 	chunk   int64
+	workers int
 	hub     *Hub
 	paused  atomic.Bool
 }
@@ -74,6 +75,11 @@ func New(ctx context.Context, cfg *config.Config, logger *log.Logger) (*Engine, 
 	if chunk < 1<<20 || chunk > 8<<20 || chunk&(chunk-1) != 0 {
 		chunk = 4 << 20
 	}
+	// Cap chunks at 1 MiB so slow server links make visible progress and each
+	// request stays well below the normal 60-second API timeout.
+	if chunk > 1<<20 {
+		chunk = 1 << 20
+	}
 	eng := &Engine{
 		cfg:     cfg,
 		api:     client,
@@ -83,6 +89,7 @@ func New(ctx context.Context, cfg *config.Config, logger *log.Logger) (*Engine, 
 		logger:  logger,
 		syncers: map[string]*Syncer{},
 		chunk:   chunk,
+		workers: cfg.Client.Workers,
 		hub:     newHub(),
 	}
 	for _, sc := range cfg.SyncSets {
@@ -208,6 +215,7 @@ type Syncer struct {
 	cfg     config.SyncSetConfig
 	wake    chan struct{}
 	mu      sync.Mutex
+	stateMu sync.Mutex
 	watcher *dirWatcher
 	root    *os.Root
 }

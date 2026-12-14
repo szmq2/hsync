@@ -325,10 +325,18 @@ func (s *Syncer) pushLocal(ctx context.Context, st *state.State) error {
 		}
 	}
 	sort.Strings(files)
+	var jobs []*uploadJob
 	for _, rel := range files {
-		if err := s.reconcileLocalFile(ctx, st, local[rel]); err != nil {
+		job, err := s.planLocalFile(ctx, st, local[rel])
+		if err != nil {
 			return err
 		}
+		if job != nil {
+			jobs = append(jobs, job)
+		}
+	}
+	if err := s.uploadJobs(ctx, st, jobs); err != nil {
+		return err
 	}
 
 	for rel, stE := range st.Entries {
@@ -393,7 +401,10 @@ func (s *Syncer) mkdir(ctx context.Context, st *state.State, rel string) error {
 	return nil
 }
 
-func (s *Syncer) reconcileLocalFile(ctx context.Context, st *state.State, le LocalEntry) error {
+// planLocalFile handles non-upload cases immediately and returns an upload job
+// when the local file must be pushed. Planning stays serial so conflict copies
+// and downloads keep their existing behavior.
+func (s *Syncer) planLocalFile(ctx context.Context, st *state.State, le LocalEntry) (*uploadJob, error) {
 	rel := le.Path
 	stE := st.Entries[rel]
 
@@ -401,51 +412,51 @@ func (s *Syncer) reconcileLocalFile(ctx context.Context, st *state.State, le Loc
 		// Local file replaced a remote directory: keep it as a conflict copy,
 		// restore the local directory.
 		if _, err := s.uploadConflictCopy(ctx, st, rel); err != nil {
-			return err
+			return nil, err
 		}
 		if err := s.remove(rel); err != nil {
-			return err
+			return nil, err
 		}
 		if err := s.ensureDir(rel); err != nil {
-			return err
+			return nil, err
 		}
 		st.Entries[rel] = &state.Entry{
 			FileID: stE.FileID, Kind: "dir", Version: stE.Version,
 			Mtime: stE.Mtime, LocalMtime: le.Mtime, Present: true,
 		}
-		return nil
+		return nil, nil
 	}
 
 	if stE != nil && !stE.Deleted && stE.Present && stE.Kind == "file" &&
 		le.Size == stE.LocalSize && le.Mtime == stE.LocalMtime {
-		return nil
+		return nil, nil
 	}
 
 	hash, err := s.hash(rel)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if stE != nil && !stE.Deleted && stE.Kind == "file" && hash == stE.LocalHash {
 		stE.LocalSize = le.Size
 		stE.LocalMtime = le.Mtime
 		stE.Present = true
-		return nil
+		return nil, nil
 	}
 
 	base := int64(0)
 	if stE != nil && !stE.Deleted && stE.Kind == "file" {
 		base = stE.Version
 	}
-	_, err = s.uploadFile(ctx, st, rel, base)
-	var vc *versionConflictError
-	if errors.As(err, &vc) {
-		return s.resolveUploadConflict(ctx, st, rel, vc.current)
+	target := uploadTarget{
+		rel: rel, baseVersion: base, size: le.Size, mtime: le.Mtime, hash: hash,
 	}
-	var pc *pathConflictError
-	if errors.As(err, &pc) {
-		return s.resolvePathConflict(ctx, st, rel, pc.current)
+	var pending *state.UploadProgress
+	if p := st.Uploads[rel]; p != nil &&
+		p.Size == target.size && p.Mtime == target.mtime && p.Hash == target.hash &&
+		p.BaseVersion == target.baseVersion && p.ChunkSize == s.eng.chunk {
+		pending = p
 	}
-	return err
+	return &uploadJob{target: target, pending: pending}, nil
 }
 
 func (s *Syncer) resolveUploadConflict(ctx context.Context, st *state.State, rel string, current *api.FileEntry) error {

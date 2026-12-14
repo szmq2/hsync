@@ -43,13 +43,24 @@ function escapeHtml(value) {
 }
 
 function fmtBytes(n) {
-  n = Number(n) || 0;
-  if (n < 1024) return n + " B";
+  n = Math.max(0, Number(n) || 0);
+  if (n < 1024) return Math.round(n) + " B";
   const units = ["KB", "MB", "GB", "TB"];
   let v = n / 1024;
   let i = 0;
   while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
-  return (v >= 100 ? v.toFixed(0) : v.toFixed(1)) + " " + units[i];
+  return v.toFixed(1) + " " + units[i];
+}
+
+function fmtRate(n) {
+  n = Number(n);
+  if (!isFinite(n) || n <= 0) return "--";
+  if (n < 1024) return Math.round(n) + " B/s";
+  const units = ["KB/s", "MB/s", "GB/s", "TB/s"];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return v.toFixed(1) + " " + units[i];
 }
 
 function fmtTime(value, fallback) {
@@ -235,7 +246,7 @@ function renderStatus(st) {
     banner.classList.add("hidden");
   }
 
-  renderTransfers(st.transfers || []);
+  renderTransfers(st.transfers || [], st.pendingUploads || 0);
   renderSyncSets(st.syncSets || []);
   renderActivities(st.activities || []);
   renderConflicts(conflicts);
@@ -245,16 +256,17 @@ function renderStatus(st) {
   }
 }
 
-function renderTransfers(transfers) {
+function renderTransfers(transfers, pending) {
   const box = $("transfers");
-  $("transferCount").textContent = transfers.length ? transfers.length + " 个任务" : "";
   if (!transfers.length) {
+    $("transferCount").textContent = pending > 0 ? `剩余 ${pending} 个上传任务` : "";
     box.innerHTML = '<div class="empty">当前没有传输任务</div>';
     speedCache.clear();
     return;
   }
   const now = Date.now();
   const seen = new Set();
+  let sumDone = 0, sumTotal = 0, totalSpeed = 0;
   const rows = transfers.map((t) => {
     const key = `${t.syncSetId}|${t.direction}|${t.path}`;
     seen.add(key);
@@ -270,10 +282,13 @@ function renderTransfers(transfers) {
       }
     }
     speedCache.set(key, { done: t.done, at: now, speed });
+    sumDone += t.done || 0;
+    sumTotal += t.total || 0;
+    totalSpeed += speed;
     const pct = t.total > 0 ? Math.min(100, (t.done / t.total) * 100) : 0;
     const dir = t.direction === "upload" ? "up" : "down";
     const arrow = t.direction === "upload" ? "↑" : "↓";
-    const meta = `${fmtBytes(t.done)} / ${fmtBytes(t.total)}` + (speed > 0 ? ` · ${fmtBytes(speed)}/s` : "");
+    const meta = `${fmtBytes(t.done)} / ${fmtBytes(t.total)} · ${fmtRate(speed)}`;
     return `<div class="transfer">
       <div class="transfer-dir ${dir}">${arrow}</div>
       <div class="transfer-body">
@@ -286,6 +301,9 @@ function renderTransfers(transfers) {
   for (const key of speedCache.keys()) {
     if (!seen.has(key)) speedCache.delete(key);
   }
+  let summary = `${transfers.length} 个任务 · ${fmtBytes(sumDone)} / ${fmtBytes(sumTotal)} · 总速率 ${fmtRate(totalSpeed)}`;
+  if (pending > 0) summary += ` · 剩余 ${pending} 个`;
+  $("transferCount").textContent = summary;
   box.innerHTML = rows.join("");
 }
 
@@ -528,6 +546,7 @@ async function loadSettings() {
     const toggle = $("autostartToggle");
     toggle.checked = !!st.autostart;
     toggle.disabled = !st.autostartSupported;
+    $("workersInput").value = st.workers || 4;
     $("settingsSets").innerHTML = (st.syncSets || []).map((s) => {
       return `<div class="ignore-set">
         <div class="ignore-head">
@@ -552,11 +571,16 @@ async function saveSettings() {
   document.querySelectorAll("textarea.ignore-editor").forEach((el) => {
     ignores[el.dataset.id] = el.value.split(/\r?\n/).map((v) => v.trim()).filter(Boolean);
   });
+  const workers = Number($("workersInput").value);
+  if (!Number.isInteger(workers) || workers < 1 || workers > 16) {
+    toast("并发上传数必须是 1 到 16 之间的整数");
+    return;
+  }
   const btn = $("btnSaveSettings");
   btn.disabled = true;
   $("saveHint").textContent = "保存中…";
   try {
-    await svc().SaveSettings({ ignores, autostart: $("autostartToggle").checked });
+    await svc().SaveSettings({ ignores, autostart: $("autostartToggle").checked, workers });
     $("saveHint").textContent = "";
     toast("设置已保存，同步引擎正在重启");
     setTimeout(loadSettings, 1200);
@@ -584,11 +608,12 @@ function renderWizardSets(info) {
   $("wizDevice").textContent = "设备 " + info.deviceName;
   $("wizServerInfo").textContent = info.serverVersion ? "服务端 " + info.serverVersion : "";
   const box = $("wizSets");
-  if (!info.syncSets.length) {
+  const sets = info.syncSets || [];
+  if (!sets.length) {
     box.innerHTML = '<div class="empty">该 token 没有已授权的同步集，请先在服务端 grant</div>';
     return;
   }
-  box.innerHTML = info.syncSets.map((s) => {
+  box.innerHTML = sets.map((s) => {
     return `<div class="wiz-set" data-id="${escapeHtml(s.id)}">
       <input type="checkbox" checked />
       <div class="wiz-set-body">
@@ -627,6 +652,10 @@ async function connectServer() {
   btn.textContent = "连接中…";
   try {
     conn = await svc().CheckConnection(serverUrl, token);
+    if (!(conn.syncSets || []).length) {
+      showWizError("该 token 没有已授权的同步集，请先在服务端对该设备执行 sync-set grant，然后重新测试连接");
+      return;
+    }
     renderWizardSets(conn);
     $("wizStep1").classList.add("hidden");
     $("wizStep2").classList.remove("hidden");
@@ -659,6 +688,11 @@ async function startSync() {
     showWizError("请至少勾选一个同步目录", true);
     return;
   }
+  const workers = Number($("wizWorkers").value);
+  if (!Number.isInteger(workers) || workers < 1 || workers > 16) {
+    showWizError("并发上传数必须是 1 到 16 之间的整数", true);
+    return;
+  }
   const btn = $("btnStart");
   btn.disabled = true;
   btn.textContent = "正在保存…";
@@ -666,6 +700,7 @@ async function startSync() {
     await svc().SaveSetup({
       serverUrl: $("wizServer").value.trim(),
       token: $("wizToken").value.trim(),
+      workers,
       syncSets: picks,
     });
     boot.configured = true;

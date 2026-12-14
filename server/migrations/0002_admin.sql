@@ -1,5 +1,5 @@
 -- Web 管理后台：管理员凭据（单行）。
--- password_hash 使用 argon2id 编码字符串，由 hsync-server admin set-password 写入。
+-- password_hash 使用 argon2id 编码字符串，由 hs admin set-password 写入。
 CREATE TABLE IF NOT EXISTS admin_settings (
     id            INTEGER PRIMARY KEY CHECK (id = 1),
     password_hash TEXT NOT NULL,

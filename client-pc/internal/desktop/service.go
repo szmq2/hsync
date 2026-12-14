@@ -76,6 +76,7 @@ type SetupSyncSet struct {
 type SetupRequest struct {
 	ServerURL string         `json:"serverUrl"`
 	Token     string         `json:"token"`
+	Workers   int            `json:"workers"`
 	SyncSets  []SetupSyncSet `json:"syncSets"`
 }
 
@@ -95,13 +96,15 @@ type Settings struct {
 	ServerURL          string            `json:"serverUrl"`
 	Autostart          bool              `json:"autostart"`
 	AutostartSupported bool              `json:"autostartSupported"`
+	Workers            int               `json:"workers"`
 	SyncSets           []SettingsSyncSet `json:"syncSets"`
 }
 
-// SettingsRequest updates ignores and the autostart toggle.
+// SettingsRequest updates ignores, upload concurrency and the autostart toggle.
 type SettingsRequest struct {
 	Ignores   map[string][]string `json:"ignores"`
 	Autostart bool                `json:"autostart"`
+	Workers   int                 `json:"workers"`
 }
 
 // ManagedSyncSet is one authorized sync set shown on the management page.
@@ -129,17 +132,18 @@ type SyncSetOverview struct {
 
 // Status is polled by the frontend roughly once per second.
 type Status struct {
-	Running    bool                   `json:"running"`
-	Starting   bool                   `json:"starting"`
-	Paused     bool                   `json:"paused"`
-	LastError  string                 `json:"lastError"`
-	ConfigPath string                 `json:"configPath"`
-	DeviceName string                 `json:"deviceName"`
-	ServerURL  string                 `json:"serverUrl"`
-	SyncSets   []syncer.SyncSetStatus `json:"syncSets"`
-	Transfers  []syncer.Transfer      `json:"transfers"`
-	Activities []syncer.Activity      `json:"activities"`
-	Conflicts  []syncer.Conflict      `json:"conflicts"`
+	Running        bool                   `json:"running"`
+	Starting       bool                   `json:"starting"`
+	Paused         bool                   `json:"paused"`
+	LastError      string                 `json:"lastError"`
+	ConfigPath     string                 `json:"configPath"`
+	DeviceName     string                 `json:"deviceName"`
+	ServerURL      string                 `json:"serverUrl"`
+	SyncSets       []syncer.SyncSetStatus `json:"syncSets"`
+	Transfers      []syncer.Transfer      `json:"transfers"`
+	PendingUploads int                    `json:"pendingUploads"`
+	Activities     []syncer.Activity      `json:"activities"`
+	Conflicts      []syncer.Conflict      `json:"conflicts"`
 }
 
 // Service is the Wails-bound backend. All exported methods are callable from
@@ -237,7 +241,11 @@ func (s *Service) CheckConnection(serverURL, token string) (*ConnectionInfo, err
 		return nil, fmt.Errorf("读取同步集失败：%w", err)
 	}
 	home, _ := os.UserHomeDir()
-	info := &ConnectionInfo{DeviceName: me.Device.Name, ServerVersion: me.ServerVersion}
+	info := &ConnectionInfo{
+		DeviceName:    me.Device.Name,
+		ServerVersion: me.ServerVersion,
+		SyncSets:      []RemoteSyncSet{},
+	}
 	for _, ss := range sets {
 		info.SyncSets = append(info.SyncSets, RemoteSyncSet{
 			ID: ss.ID, Name: ss.Name, Mode: ss.Mode, RootPath: ss.RootPath,
@@ -269,6 +277,13 @@ func (s *Service) SaveSetup(req SetupRequest) error {
 		return err
 	}
 
+	workers := req.Workers
+	if workers <= 0 {
+		workers = 4
+	}
+	if workers > 16 {
+		workers = 16
+	}
 	cfg := &config.Config{
 		Device: config.DeviceConfig{
 			Name:      info.DeviceName,
@@ -276,7 +291,7 @@ func (s *Service) SaveSetup(req SetupRequest) error {
 			TokenFile: tokenPath,
 		},
 		Client: config.ClientConfig{
-			Workers:           4,
+			Workers:           workers,
 			RescanIntervalSec: 300,
 			StateDir:          "state",
 		},
@@ -509,6 +524,7 @@ func (s *Service) GetStatus() Status {
 		out.Paused = snap.Paused
 		out.SyncSets = append(out.SyncSets, snap.Sets...)
 		out.Transfers = append(out.Transfers, snap.Transfers...)
+		out.PendingUploads = snap.PendingUploads
 		out.Activities = append(out.Activities, snap.Activities...)
 		out.Conflicts = append(out.Conflicts, snap.Conflicts...)
 		return out
@@ -587,6 +603,7 @@ func (s *Service) GetSettings() (*Settings, error) {
 		DeviceName:         cfg.Device.Name,
 		ServerURL:          cfg.Device.ServerURL,
 		AutostartSupported: runtime.GOOS == "windows",
+		Workers:            cfg.Client.Workers,
 	}
 	names := map[string]string{}
 	if eng := s.currentEngine(); eng != nil {
@@ -616,6 +633,10 @@ func (s *Service) SaveSettings(req SettingsRequest) error {
 	if err != nil {
 		return err
 	}
+	if req.Workers < 1 || req.Workers > 16 {
+		return errors.New("并发上传数必须在 1 到 16 之间")
+	}
+	cfg.Client.Workers = req.Workers
 	for i := range cfg.SyncSets {
 		ss := &cfg.SyncSets[i]
 		if ignore, ok := req.Ignores[ss.ID]; ok {

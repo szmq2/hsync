@@ -1,4 +1,4 @@
-// hsync-server implements the hsync M1 server: device auth, sync-set APIs,
+// hs implements the hsync server: device auth, sync-set APIs,
 // chunked upload/download, change log, trash, delete confirmation and WebSocket
 // notifications.
 package main
@@ -41,21 +41,26 @@ func main() {
 		runAdmin(os.Args[2:])
 	case "version", "--version", "-version":
 		fmt.Println(version)
+	case "help", "--help", "-h":
+		fmt.Fprint(os.Stdout, usageText)
 	default:
 		usage()
 		os.Exit(2)
 	}
 }
 
-func usage() {
-	fmt.Fprintln(os.Stderr, `usage: hsync-server <command> [flags]
+const usageText = `usage: hs <command> [flags]
 
 commands:
   serve        start the HTTP/WebSocket server
-  device       manage devices (add, list, revoke)
+  device       manage devices (add, list, revoke, delete)
   sync-set     manage sync sets (add, list, grant, revoke)
   admin        manage the web console (set-password)
-  version      print the server version`)
+  version      print the server version
+`
+
+func usage() {
+	fmt.Fprint(os.Stderr, usageText)
 }
 
 // validateListen rejects plaintext listeners on non-loopback addresses.
@@ -147,7 +152,7 @@ func runServe(args []string) {
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("hsync-server %s listening on %s (data: %s)", version, *addr, st.DataDir())
+		log.Printf("hs %s listening on %s (data: %s)", version, *addr, st.DataDir())
 		if certFile != "" {
 			log.Print("TLS enabled")
 			errCh <- srv.ListenAndServeTLS(certFile, keyFile)
@@ -201,7 +206,7 @@ func adminStore(dataDir string) *store.Store {
 
 func runDevice(args []string) {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: hsync-server device <add|list|revoke> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: hs device <add|list|revoke|delete> [flags]")
 		os.Exit(2)
 	}
 	switch args[0] {
@@ -252,6 +257,20 @@ func runDevice(args []string) {
 			log.Fatalf("revoke device: %v", err)
 		}
 		fmt.Printf("revoked %s\n", *name)
+	case "delete":
+		fs := flag.NewFlagSet("device delete", flag.ExitOnError)
+		dataDir := fs.String("data", "./data", "data directory")
+		name := fs.String("name", "", "device name")
+		_ = fs.Parse(args[1:])
+		if *name == "" {
+			log.Fatal("--name is required")
+		}
+		st := adminStore(*dataDir)
+		defer st.Close()
+		if err := st.DeleteDevice(context.Background(), *name); err != nil {
+			log.Fatalf("delete device: %v", err)
+		}
+		fmt.Printf("deleted %s\n", *name)
 	default:
 		fmt.Fprintln(os.Stderr, "unknown device command")
 		os.Exit(2)
@@ -275,7 +294,7 @@ func (v *stringList) Set(raw string) error {
 
 func runAdmin(args []string) {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: hsync-server admin set-password [flags]")
+		fmt.Fprintln(os.Stderr, "usage: hs admin set-password [flags]")
 		os.Exit(2)
 	}
 	switch args[0] {
@@ -313,7 +332,7 @@ func runAdmin(args []string) {
 
 func runSyncSet(args []string) {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: hsync-server sync-set <add|list|grant|revoke> [flags]")
+		fmt.Fprintln(os.Stderr, "usage: hs sync-set <add|list|grant|revoke> [flags]")
 		os.Exit(2)
 	}
 	switch args[0] {
