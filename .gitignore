@@ -4,6 +4,7 @@
 /server/bin/
 /client-pc/hsync
 /client-pc/hsync.exe
+/client-pc/bin/
 hs.exe
 *.test
 *.out
