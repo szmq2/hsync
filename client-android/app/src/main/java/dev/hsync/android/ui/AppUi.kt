@@ -30,6 +30,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -419,7 +420,15 @@ private fun SyncSetCard(
             )
             val state = status?.state ?: "idle"
             val line = when (state) {
-                "syncing" -> status?.current?.ifEmpty { "正在同步…" } ?: "正在同步…"
+                "syncing" -> buildString {
+                    append(status?.current?.ifEmpty { "正在同步…" } ?: "正在同步…")
+                    val pending = status?.pendingUploads ?: 0
+                    if (pending > 0) append(" · 待传 ").append(pending)
+                    val bps = status?.uploadBps ?: 0
+                    if (bps > 0) append(" · ").append(sizeLabel(bps)).append("/s")
+                    val done = status?.uploadBytes ?: 0
+                    if (done > 0) append(" · 已传 ").append(sizeLabel(done))
+                }
                 "error" -> "错误：" + (status?.message ?: "")
                 "paused" -> "已暂停"
                 else -> {
@@ -436,6 +445,43 @@ private fun SyncSetCard(
                     else -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
             )
+            val active = status?.active.orEmpty()
+            if (state == "syncing" && active.isNotEmpty()) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    active.take(5).forEach { t ->
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                t.path.substringAfterLast('/'),
+                                fontSize = 12.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            LinearProgressIndicator(
+                                progress = {
+                                    if (t.total > 0) (t.done.toFloat() / t.total).coerceIn(0f, 1f) else 0f
+                                },
+                                modifier = Modifier.fillMaxWidth().height(4.dp),
+                            )
+                            Text(
+                                sizeLabel(t.done) + " / " + sizeLabel(t.total) +
+                                    if (t.bps > 0) " · " + sizeLabel(t.bps) + "/s" else "",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    if (active.size > 5) {
+                        Text(
+                            "… 另有 ${active.size - 5} 个文件正在上传",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
             if ((status?.conflicts ?: 0) > 0) {
                 Text(
                     "已产生 ${status!!.conflicts} 个冲突副本（文件名含 conflict）",

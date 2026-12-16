@@ -17,17 +17,26 @@ import dev.hsync.android.storage.Entry
 import dev.hsync.android.storage.SyncState
 import dev.hsync.android.storage.UploadProgress
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
 import java.io.OutputStream
 import java.security.MessageDigest
 import java.text.SimpleDateFormat
+import java.util.Collections
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
 private class CursorExpired : Exception("cursor expired")
+
+/** 上传并发数：兼顾 Cloudflare 隧道吞吐与 SAF 并发读写的稳定性。 */
+private const val UPLOAD_CONCURRENCY = 3
 
 private class VersionConflict(val current: FileEntry?) : Exception("version conflict")
 private class PathConflict(val current: FileEntry?) : Exception("path conflict")
@@ -62,6 +71,13 @@ class Syncer(
 
     private val chunkSize: Long = 1L shl 20
 
+    /** 并行上传时保护 state.entries / state.uploads / 状态落盘。 */
+    private val stateLock = Any()
+
+    // 上传速率采样（500ms 窗口）
+    private var rateWindowStart = 0L
+    private var rateWindowBytes = 0L
+
     val isPaused: Boolean get() = engine.allPaused()
 
     suspend fun syncOnce() = withContext(Dispatchers.IO) {
@@ -69,7 +85,13 @@ class Syncer(
             engine.setStatus(setId) { it.copy(state = "paused", message = "已暂停") }
             return@withContext
         }
-        engine.setStatus(setId) { it.copy(state = "syncing", message = "正在同步", current = "") }
+        synchronized(stateLock) {
+            rateWindowStart = 0
+            rateWindowBytes = 0
+        }
+        engine.setStatus(setId) {
+            it.copy(state = "syncing", message = "正在同步", current = "", uploadBps = 0)
+        }
         state = engine.stateStore.load(setId)
         try {
             when {
@@ -93,13 +115,21 @@ class Syncer(
             }
             engine.stateStore.save(state)
             engine.setStatus(setId) {
-                it.copy(state = "idle", message = "", lastSyncAt = System.currentTimeMillis(), current = "")
+                it.copy(
+                    state = "idle", message = "", lastSyncAt = System.currentTimeMillis(),
+                    current = "", uploadBps = 0, pendingUploads = 0, active = emptyList(),
+                )
             }
         } catch (e: Exception) {
             engine.stateStore.save(state)
             val msg = describe(e)
             engine.note("[$setId] 同步失败：$msg", "error")
-            engine.setStatus(setId) { it.copy(state = "error", message = msg, current = "") }
+            engine.setStatus(setId) {
+                it.copy(
+                    state = "error", message = msg, current = "",
+                    uploadBps = 0, pendingUploads = 0, active = emptyList(),
+                )
+            }
         }
     }
 
@@ -110,6 +140,58 @@ class Syncer(
 
     private fun log(text: String) {
         engine.note("[$setId] $text")
+    }
+
+    private fun clearUpload(rel: String) = synchronized(stateLock) { state.uploads.remove(rel) }
+
+    private fun activeStart(path: String, total: Long) {
+        engine.setStatus(setId) { st ->
+            st.copy(active = st.active.filterNot { it.path == path } + ActiveTransfer(path, 0, total, 0))
+        }
+    }
+
+    private fun activeProgress(path: String, done: Long, bps: Long) {
+        engine.setStatus(setId) { st ->
+            st.copy(
+                active = st.active.map {
+                    if (it.path == path) it.copy(done = done, bps = bps) else it
+                },
+            )
+        }
+    }
+
+    private fun activeDone(path: String) {
+        engine.setStatus(setId) { st -> st.copy(active = st.active.filterNot { it.path == path }) }
+    }
+
+    /**
+     * 累计已上传字节并按 500ms 窗口估算速率，用于首页显示实时上传速度。
+     */
+    private fun recordUploadBytes(bytes: Long) {
+        val now = System.currentTimeMillis()
+        var bps: Long? = null
+        synchronized(stateLock) {
+            rateWindowBytes += bytes
+            val elapsed = now - rateWindowStart
+            bps = when {
+                rateWindowStart == 0L || elapsed < 0 -> {
+                    rateWindowStart = now
+                    rateWindowBytes = 0
+                    null
+                }
+                elapsed >= 500 -> {
+                    val value = rateWindowBytes * 1000 / elapsed
+                    rateWindowStart = now
+                    rateWindowBytes = 0
+                    value
+                }
+                else -> null
+            }
+        }
+        val measured = bps
+        engine.setStatus(setId) { st ->
+            st.copy(uploadBytes = st.uploadBytes + bytes, uploadBps = measured ?: st.uploadBps)
+        }
     }
 
     // ---- 远端变更 ----
@@ -298,7 +380,7 @@ class Syncer(
 
     // ---- 本地变更 ----
 
-    private fun pushLocal() {
+    private suspend fun pushLocal() {
         if (mode == MODE_READ_ONLY) {
             restoreReadOnly()
             return
@@ -503,52 +585,79 @@ class Syncer(
                 it.baseVersion == target.baseVersion && it.chunkSize == chunkSize
         }
         val entry = runUpload(target, pending) { p ->
-            state.uploads[rel] = p
+            synchronized(stateLock) {
+                state.uploads[rel] = p
+                engine.stateStore.save(state)
+            }
+        }.also { activeDone(rel) } ?: throw IllegalStateException("complete 未返回文件条目")
+        synchronized(stateLock) {
+            state.uploads.remove(rel)
+            setUploaded(rel, entry, target.size, target.mtime, target.hash)
             engine.stateStore.save(state)
-        } ?: throw IllegalStateException("complete 未返回文件条目")
-        state.uploads.remove(rel)
-        setUploaded(rel, entry, target.size, target.mtime, target.hash)
-        engine.stateStore.save(state)
-        engine.setStatus(setId) {
-            it.copy(uploadBytes = it.uploadBytes + target.size)
         }
         log("已上传 $rel（v${entry.version}，${target.size} 字节）")
         return entry
     }
 
-    /** 串行上传，冲突项在全部上传完成后统一处理（SAF 并发读写不稳定）。 */
-    private fun uploadJobs(jobs: List<UploadJob>) {
+    /**
+     * 并发上传（与 client-pc 一致的思路），默认 [UPLOAD_CONCURRENCY] 个 worker。
+     * 冲突项在全部上传完成后统一处理，避免与并发中的写操作交叉。
+     */
+    private suspend fun uploadJobs(jobs: List<UploadJob>) {
         if (jobs.isEmpty()) return
         engine.setStatus(setId) { it.copy(pendingUploads = jobs.size) }
-        val conflicts = ArrayList<Pair<UploadJob, Exception>>()
-        for (job in jobs) {
-            val result = runCatching {
-                runUpload(job.target, job.pending) { p ->
-                    state.uploads[job.target.rel] = p
-                    engine.stateStore.save(state)
+        val conflicts = Collections.synchronizedList(ArrayList<Pair<UploadJob, Exception>>())
+        val failures = Collections.synchronizedList(ArrayList<Exception>())
+        val workers = minOf(UPLOAD_CONCURRENCY, jobs.size)
+        coroutineScope {
+            val gate = Semaphore(workers)
+            jobs.map { job ->
+                async(Dispatchers.IO) {
+                    gate.withPermit { runUploadJob(job, conflicts, failures) }
                 }
-            }
-            engine.setStatus(setId) { it.copy(pendingUploads = (it.pendingUploads - 1).coerceAtLeast(0)) }
-            result.onSuccess { entry ->
-                if (entry == null) throw IllegalStateException("complete 未返回文件条目")
-                state.uploads.remove(job.target.rel)
-                setUploaded(job.target.rel, entry, job.target.size, job.target.mtime, job.target.hash)
-                engine.stateStore.save(state)
-                engine.setStatus(setId) { it.copy(uploadBytes = it.uploadBytes + job.target.size) }
-                log("已上传 ${job.target.rel}（v${entry.version}，${job.target.size} 字节）")
-            }.onFailure { err ->
-                val mapped = mapUploadError(err as Exception)
-                if (mapped is VersionConflict || mapped is PathConflict) {
-                    conflicts.add(job to mapped)
-                } else {
-                    throw mapped
-                }
-            }
+            }.awaitAll()
         }
+        if (failures.isNotEmpty()) throw failures.first()
         for ((job, err) in conflicts) {
             when (err) {
                 is VersionConflict -> resolveUploadConflict(job.target.rel, err.current)
                 is PathConflict -> resolvePathConflict(job.target.rel, err.current)
+            }
+        }
+    }
+
+    private fun runUploadJob(
+        job: UploadJob,
+        conflicts: MutableList<Pair<UploadJob, Exception>>,
+        failures: MutableList<Exception>,
+    ) {
+        val result = runCatching {
+            runUpload(job.target, job.pending) { p ->
+                synchronized(stateLock) {
+                    state.uploads[job.target.rel] = p
+                    engine.stateStore.save(state)
+                }
+            }
+        }
+        activeDone(job.target.rel)
+        engine.setStatus(setId) { it.copy(pendingUploads = (it.pendingUploads - 1).coerceAtLeast(0)) }
+        result.onSuccess { entry ->
+            if (entry == null) {
+                failures.add(IllegalStateException("complete 未返回文件条目"))
+                return
+            }
+            synchronized(stateLock) {
+                state.uploads.remove(job.target.rel)
+                setUploaded(job.target.rel, entry, job.target.size, job.target.mtime, job.target.hash)
+                engine.stateStore.save(state)
+            }
+            log("已上传 ${job.target.rel}（v${entry.version}，${job.target.size} 字节）")
+        }.onFailure { err ->
+            val mapped = mapUploadError(err as? Exception ?: Exception(err))
+            if (mapped is VersionConflict || mapped is PathConflict) {
+                conflicts.add(job to mapped)
+            } else {
+                failures.add(mapped)
             }
         }
     }
@@ -562,7 +671,7 @@ class Syncer(
                 if (cur != null && cur.status == "open") {
                     session = cur
                 } else if (cur != null && cur.status == "completed" && cur.file != null) {
-                    state.uploads.remove(target.rel)
+                    clearUpload(target.rel)
                     return cur.file
                 }
             }
@@ -605,7 +714,7 @@ class Syncer(
                 }
             } catch (e: Exception) {
                 if (e is ApiException && (e.code == "upload_expired" || e.code == "upload_aborted")) {
-                    state.uploads.remove(target.rel)
+                    clearUpload(target.rel)
                     pending = null
                     continue
                 }
@@ -617,17 +726,17 @@ class Syncer(
             } catch (e: Exception) {
                 val mapped = mapUploadError(e)
                 if (mapped is VersionConflict) {
-                    state.uploads.remove(target.rel)
+                    clearUpload(target.rel)
                     throw mapped
                 }
                 if (e is ApiException && (e.code == "upload_expired" || e.code == "upload_aborted" || e.code == "upload_incomplete")) {
-                    state.uploads.remove(target.rel)
+                    clearUpload(target.rel)
                     pending = null
                     continue
                 }
                 throw mapped
             }
-            state.uploads.remove(target.rel)
+            clearUpload(target.rel)
             return entry
         }
         throw IllegalStateException("上传 ${target.rel} 重试后失败")
@@ -637,7 +746,10 @@ class Syncer(
         if (session.size <= 0) return
         val count = ((session.size + session.chunkSize - 1) / session.chunkSize).toInt()
         val buf = ByteArray(session.chunkSize.toInt())
-        engine.setStatus(setId) { it.copy(current = "上传 ${session.path}") }
+        var sent = (received.size.toLong() * session.chunkSize).coerceAtMost(session.size)
+        val startTs = System.currentTimeMillis()
+        activeStart(session.path, session.size)
+        activeProgress(session.path, sent, 0)
         fs.openRead(session.path).use { input ->
             for (i in 0 until count) {
                 val offset = i.toLong() * session.chunkSize
@@ -648,6 +760,10 @@ class Syncer(
                 val chunk = buf.copyOf(read)
                 api.putPart(session.uploadId, i, chunk, sha256Hex(chunk))
                 received.add(i)
+                sent = (sent + read).coerceAtMost(session.size)
+                recordUploadBytes(chunk.size.toLong())
+                val elapsed = (System.currentTimeMillis() - startTs).coerceAtLeast(1)
+                activeProgress(session.path, sent, sent * 1000 / elapsed)
                 onPart(i)
             }
         }

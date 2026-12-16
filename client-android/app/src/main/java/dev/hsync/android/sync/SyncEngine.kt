@@ -15,6 +15,15 @@ import kotlinx.coroutines.sync.Mutex
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 
+/** 正在传输的单个文件。 */
+data class ActiveTransfer(
+    val path: String,
+    val done: Long = 0,
+    val total: Long = 0,
+    /** 该文件的平均速率（字节/秒） */
+    val bps: Long = 0,
+)
+
 /** 单个同步集的运行状态。 */
 data class SetStatus(
     val id: String,
@@ -25,11 +34,15 @@ data class SetStatus(
     val message: String = "",
     val lastSyncAt: Long = 0,
     val uploadBytes: Long = 0,
+    /** 实时上传速率（字节/秒） */
+    val uploadBps: Long = 0,
     val downloadBytes: Long = 0,
     val pendingUploads: Int = 0,
     /** 本次运行累计产生的冲突副本数 */
     val conflicts: Int = 0,
     val current: String = "",
+    /** 并发上传中的文件列表（含单文件进度与速率） */
+    val active: List<ActiveTransfer> = emptyList(),
     val rootLabel: String = "",
 )
 
@@ -86,10 +99,15 @@ class SyncEngine(
 
     fun mutexFor(syncSetId: String): Mutex = mutexes.getOrPut(syncSetId) { Mutex() }
 
+    private val statusLock = Any()
+
     fun setStatus(id: String, transform: (SetStatus) -> SetStatus) {
-        val current = _statuses.value
-        val base = current[id] ?: SetStatus(id)
-        _statuses.value = current + (id to transform(base))
+        // 并行上传时多个 worker 会并发更新，需串行化读改写
+        synchronized(statusLock) {
+            val current = _statuses.value
+            val base = current[id] ?: SetStatus(id)
+            _statuses.value = current + (id to transform(base))
+        }
     }
 
     fun setAll(statuses: Map<String, SetStatus>) {
