@@ -26,6 +26,8 @@ data/
 *.db-shm
 *.pem
 *.key
+*.jks
+*.keystore
 token
 token.txt
 server.toml

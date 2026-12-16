@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hsync Android 端 · 导入证书与配置服务器</title>
+<style>
+  body{font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;max-width:760px;margin:0 auto;padding:32px 20px 80px;color:#1b1b1b;line-height:1.7}
+  h1{font-size:22px;border-bottom:2px solid #2e7d32;padding-bottom:10px}
+  h2{font-size:17px;margin-top:32px;color:#1b5e20}
+  h3{font-size:15px;margin-top:22px}
+  code{background:#f3f4f6;padding:2px 6px;border-radius:4px;font-family:Consolas,Menlo,monospace;font-size:13px;color:#b71c1c}
+  pre{background:#1b1b1b;color:#e0e0e0;padding:14px;border-radius:8px;overflow:auto;font-size:13px;line-height:1.5}
+  pre code{background:none;color:#e0e0e0;padding:0}
+  .tip{background:#e8f5e9;border-left:4px solid #2e7d32;padding:10px 14px;margin:14px 0;border-radius:4px;font-size:14px}
+  .warn{background:#fff3e0;border-left:4px solid #ef6c00;padding:10px 14px;margin:14px 0;border-radius:4px;font-size:14px}
+  .step{background:#fafafa;border:1px solid #e0e0e0;border-radius:8px;padding:12px 16px;margin:10px 0}
+  .step b{color:#1b5e20}
+  ol li{margin:8px 0}
+  .kbd{border:1px solid #bbb;border-bottom-width:2px;border-radius:4px;padding:1px 6px;font-size:12px;background:#f5f5f5}
+</style>
+</head>
+<body>
+
+<h1>hsync Android 端 · 导入证书与配置服务器</h1>
+
+<p>Android 端与服务端的通信强制使用 HTTPS。服务器如果用的是<strong>公共受信任证书</strong>（如 Tailscale <code>*.ts.net</code>、Cloudflare、Let's Encrypt），手机系统已内置其根证书，<strong>无需导入</strong>，直接跳到「配置服务器地址」。只有使用<strong>自签名证书</strong>时才需要把证书导入 App。</p>
+
+<h2>一、判断你的服务器用的是哪种证书</h2>
+<div class="step">在电脑浏览器（同 Tailscale 网络内）打开服务器地址 <code>https://你的服务器地址</code>，看地址栏左侧的锁：
+<ul>
+<li>显示正常的锁 → 公共证书，<b>无需导入</b>，跳第二步。</li>
+<li>提示「连接不是私密连接」/「您的连接不是私密连接」 → 自签名证书，需要按第三步导入。</li>
+</ul>
+</div>
+
+<h2>二、配置服务器地址（公共证书场景）</h2>
+<ol>
+<li>在手机上打开 hsync App，进入<strong>设备登记</strong>页。</li>
+<li><b>服务器地址</b>：填写 <code>https://&lt;server&gt;.&lt;tailnet&gt;.ts.net</code>（或你的域名），<strong>默认 443 端口就不要加 <code>:8443</code></strong>。如果服务端是直接监听 <code>0.0.0.0:8443</code> 才需要写 <code>:8443</code>。</li>
+<li><b>设备名</b>：与服务端后台「新增设备」时填的注册名一致。</li>
+<li><b>注册令牌</b>：在服务端后台 <code>https://你的服务器地址/admin/</code> 新增设备后获得，一次性有效。</li>
+<li>点「登记设备」，成功后首页会列出你被授权的同步集。</li>
+</ol>
+
+<h2>三、自签名证书：导出证书</h2>
+<p>在能访问服务器的电脑上执行（任选其一）：</p>
+
+<h3>方式 1：从服务器导出（推荐）</h3>
+<p>如果服务端是用 <code>--tls-cert xxx.crt</code> 启动的，那个 <code>.crt</code> 文件就是证书，直接复制到手机即可。</p>
+
+<h3>方式 2：从服务器在线抓取</h3>
+<pre><code># Windows PowerShell（需先装 openssl，或用 Git 自带的）
+openssl s_client -connect 你的服务器地址:443 -showcerts &lt; NUL 2&gt; NUL | openssl x509 -outform PEM -out server.pem
+
+# macOS / Linux
+openssl s_client -connect 你的服务器地址:443 -showcerts &lt; /dev/null 2&gt;/dev/null | openssl x509 -outform PEM -out server.pem</code></pre>
+
+<p>得到 <code>server.pem</code>（内容以 <code>-----BEGIN CERTIFICATE-----</code> 开头）。</p>
+
+<div class="tip">没有 openssl？用 Windows 自带：浏览器访问服务器 → 地址栏锁 → 证书 → 详细信息 → 复制到文件 → 选「Base-64 编码 X.509(.CER)」→ 保存为 <code>server.cer</code>，同样可用。</div>
+
+<h2>四、把证书传到手机</h2>
+<ul>
+<li>微信/QQ「文件传输助手」发到手机，或用数据线拷贝，或放到手机 <code>Download</code> 目录。</li>
+<li>记住它在手机上的位置即可，App 会用系统文件选择器让你选。</li>
+</ul>
+
+<h2>五、在 App 里导入证书并配置</h2>
+<ol>
+<li>打开 hsync App（未登记时直接在登记页；已登记则进<strong>设置</strong>）。</li>
+<li>点「导入证书」，在系统文件选择器里找到刚才的 <code>server.pem</code> / <code>server.cer</code>。</li>
+<li>提示「证书已导入」后，在<strong>服务器地址</strong>框填 <code>https://你的服务器地址</code>。</li>
+<li>填写设备名、注册令牌，点「登记设备」。</li>
+</ol>
+
+<div class="warn">导入证书只对 hsync 本 App 生效，不影响手机上其它应用，也不会写入系统信任库，随时可在设置里「清除证书」。</div>
+
+<h2>六、验证连接</h2>
+<ol>
+<li>登记成功后首页显示设备名和服务器地址。</li>
+<li>在「可添加的同步集」选一个，点「选择目录」，授予手机上某个文件夹的读写权限（建议新建一个空文件夹，如 <code>Download/hsync-photos</code>）。</li>
+<li>点「立即同步」，下拉进<strong>日志</strong>查看。正常会出现「全量清单：N 个条目」「已上传/已下载」字样。</li>
+</ol>
+
+<h2>常见问题</h2>
+
+<h3>Q: 提示「无法连接服务器」或握手失败</h3>
+<p>① 手机和服务器在同一个 Tailscale 网络（<code>tailscale status</code> 确认）；② 地址不要带多余的 <code>:8443</code>；③ 自签名证书必须导入，仅浏览器信任不够。</p>
+
+<h3>Q: 提示「证书校验失败」</h3>
+<p>证书没导入或不匹配当前服务器域名。到设置里清除后重新导入；确认抓的是<strong>服务器实际使用的那张证书</strong>（如果前面还有反向代理，要抓代理对外的证书）。</p>
+
+<h3>Q: 提示「设备未被授权该同步集」</h3>
+<p>去服务端后台 → 设备 → 给该设备勾选对应同步集的权限，手机端点「刷新」即可。</p>
+
+<h3>Q: 换了证书 / 服务器域名后连不上</h3>
+<p>设置 → 清除证书 → 重新导入新证书；如域名变了，在设置里「重置设备」后重新登记。</p>
+
+</body>
+</html>
