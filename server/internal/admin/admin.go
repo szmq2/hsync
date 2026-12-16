@@ -99,6 +99,7 @@ func (h *Handler) routes() http.Handler {
 	mux.Handle("GET /admin/api/devices", h.require(http.HandlerFunc(h.listDevices)))
 	mux.Handle("POST /admin/api/devices", h.require(http.HandlerFunc(h.createDevice)))
 	mux.Handle("POST /admin/api/devices/{device_id}/revoke", h.require(http.HandlerFunc(h.revokeDevice)))
+	mux.Handle("DELETE /admin/api/devices/{device_id}", h.require(http.HandlerFunc(h.deleteDevice)))
 	mux.Handle("GET /admin/api/sync-sets", h.require(http.HandlerFunc(h.listSyncSets)))
 	mux.Handle("POST /admin/api/sync-sets", h.require(http.HandlerFunc(h.createSyncSet)))
 	mux.Handle("POST /admin/api/sync-sets/{sync_set_id}/mode", h.require(http.HandlerFunc(h.updateSyncSetMode)))

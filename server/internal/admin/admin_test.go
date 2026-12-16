@@ -212,6 +212,23 @@ func TestLoginSessionAndCSRF(t *testing.T) {
 		t.Fatalf("device list status = %d, body = %s", resp.StatusCode, body)
 	}
 
+	resp, body = env.request("DELETE", "/admin/api/devices/"+created.Device.ID, nil, env.withCSRF())
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("delete active device status = %d, want 409, body = %s", resp.StatusCode, body)
+	}
+	resp, body = env.request("POST", "/admin/api/devices/"+created.Device.ID+"/revoke", nil, env.withCSRF())
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("revoke device status = %d, body = %s", resp.StatusCode, body)
+	}
+	resp, body = env.request("DELETE", "/admin/api/devices/"+created.Device.ID, nil, env.withCSRF())
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete revoked device status = %d, body = %s", resp.StatusCode, body)
+	}
+	resp, body = env.request("GET", "/admin/api/devices", nil, nil)
+	if resp.StatusCode != http.StatusOK || bytes.Contains(body, []byte(`"phone"`)) {
+		t.Fatalf("device still listed after delete: %s", body)
+	}
+
 	resp, _ = env.request("POST", "/admin/api/logout", nil, env.withCSRF())
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("logout status = %d, want 204", resp.StatusCode)

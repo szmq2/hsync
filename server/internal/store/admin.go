@@ -135,6 +135,27 @@ func (s *Store) RevokeDeviceByID(ctx context.Context, id string) error {
 	return nil
 }
 
+// DeleteDeviceByID permanently removes a revoked device by its id.
+func (s *Store) DeleteDeviceByID(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx,
+		`DELETE FROM devices WHERE id = ? AND revoked_at IS NOT NULL`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		var revoked sql.NullInt64
+		err := s.db.QueryRowContext(ctx, `SELECT revoked_at FROM devices WHERE id = ?`, id).Scan(&revoked)
+		if errors.Is(err, sql.ErrNoRows) {
+			return apierr.NotFound("device not found")
+		}
+		if err != nil {
+			return err
+		}
+		return apierr.Conflict("device_not_revoked", "请先吊销该设备再删除", nil)
+	}
+	return nil
+}
+
 // DeviceGrant describes a device's access state for one sync set.
 type DeviceGrant struct {
 	DeviceID   string

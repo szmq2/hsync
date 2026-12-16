@@ -415,9 +415,11 @@ async function renderDevices() {
           '<td>' + esc(fmtTime(d.created_at)) + '</td>' +
           '<td>' + esc(fmtTime(d.last_seen_at)) + '</td>' +
           '<td class="mono">' + esc(d.id) + '</td>' +
-          '<td class="actions">' + (d.revoked_at ? '' :
-            '<button type="button" class="danger small" data-action="revoke-device" data-id="' +
-            esc(d.id) + '" data-name="' + esc(d.name) + '">吊销</button>') + '</td>' +
+          '<td class="actions">' + (d.revoked_at
+            ? '<button type="button" class="danger small" data-action="delete-device" data-id="' +
+              esc(d.id) + '" data-name="' + esc(d.name) + '">删除</button>'
+            : '<button type="button" class="danger small" data-action="revoke-device" data-id="' +
+              esc(d.id) + '" data-name="' + esc(d.name) + '">吊销</button>') + '</td>' +
         '</tr>';
       }).join('')
     : '<tr><td colspan="6" class="empty">暂无设备</td></tr>';
@@ -766,6 +768,12 @@ el.content.addEventListener('click', async (ev) => {
       if (!window.confirm('确认吊销设备“' + name + '”？吊销后该设备立即无法同步。')) return;
       await api('/admin/api/devices/' + encodeURIComponent(target.dataset.id) + '/revoke', { method: 'POST' });
       toast('设备已吊销');
+      await render();
+    } else if (action === 'delete-device') {
+      const name = target.dataset.name || target.dataset.id;
+      if (!window.confirm('确认永久删除设备“' + name + '”？其同步集授权与未完成上传将一并清除，此操作不可恢复。')) return;
+      await api('/admin/api/devices/' + encodeURIComponent(target.dataset.id), { method: 'DELETE' });
+      toast('设备已删除');
       await render();
     } else if (action === 'save-mode') {
       const id = target.dataset.id;

@@ -206,6 +206,14 @@ func (h *Handler) revokeDevice(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (h *Handler) deleteDevice(w http.ResponseWriter, r *http.Request) {
+	if err := h.store.DeleteDeviceByID(r.Context(), r.PathValue("device_id")); err != nil {
+		writeError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (h *Handler) listSyncSets(w http.ResponseWriter, r *http.Request) {
 	sets, err := h.store.ListSyncSetsWithStats(r.Context())
 	if err != nil {
