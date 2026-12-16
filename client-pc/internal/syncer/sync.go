@@ -107,7 +107,24 @@ func (s *Syncer) pullChanges(ctx context.Context, st *state.State) error {
 			}
 			return err
 		}
+		// Detect intra-page moves first so an upsert(new,H)+delete(old,H) pair
+		// is applied as one local rename, skipping both download and delete.
+		plan := s.pairMovesInPage(st, resp.Items)
+		renamed := map[string]bool{}
 		for _, ch := range resp.Items {
+			if oldPath, ok := plan.byNew[ch.Seq]; ok {
+				if err := s.applyLocalMove(ctx, st, ch, oldPath, renamed); err != nil {
+					s.save(st)
+					return err
+				}
+				st.Cursor = ch.Seq
+				continue
+			}
+			if oldPath, ok := plan.pairedDelete[ch.Seq]; ok && renamed[oldPath] {
+				s.markDeleted(st, ch)
+				st.Cursor = ch.Seq
+				continue
+			}
 			if err := s.applyChange(ctx, st, ch); err != nil {
 				s.save(st)
 				return err

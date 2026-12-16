@@ -104,6 +104,11 @@ func (a *desktopApp) startTray() {
 			systray.SetTitle("hsync")
 			systray.SetTooltip("hsync 同步")
 
+			// 左键单击托盘图标打开主界面；右键仍弹出菜单（默认行为）。
+			systray.SetOnTapped(func() {
+				wailsruntime.WindowShow(a.ctx)
+			})
+
 			mShow := systray.AddMenuItem("打开主界面", "Show hsync")
 			mSync := systray.AddMenuItem("立即同步", "Sync now")
 			mPause := systray.AddMenuItem("暂停同步", "Pause")

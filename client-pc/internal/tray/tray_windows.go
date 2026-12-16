@@ -21,6 +21,11 @@ func Run(ctx context.Context, cancel context.CancelFunc, eng *syncer.Engine, con
 		systray.SetTitle("hsync")
 		systray.SetTooltip(fmt.Sprintf("hsync: %s", eng.Device().Name))
 
+		// 左键单击托盘图标立即同步；右键仍弹出菜单（默认行为）。
+		systray.SetOnTapped(func() {
+			eng.TriggerAll()
+		})
+
 		mSync := systray.AddMenuItem("立即同步", "Sync now")
 		systray.AddSeparator()
 		mConfig := systray.AddMenuItem("打开配置目录", "Open config folder")
