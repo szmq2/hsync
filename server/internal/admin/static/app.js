@@ -22,7 +22,6 @@ const state = {
   tab: 'overview',
   devices: [],
   syncSets: [],
-  grantsSetId: '',
   trashFilter: '',
   files: { syncSetId: '', path: '', view: readFileView() },
 };
@@ -452,16 +451,6 @@ function showSyncSetError(message, input) {
 
 async function renderSyncSets() {
   const sets = await loadSyncSets(true);
-  let grantsHTML = '';
-  if (state.grantsSetId) {
-    try {
-      const grants = await api('/admin/api/sync-sets/' + encodeURIComponent(state.grantsSetId) + '/grants');
-      grantsHTML = grantsPanel(state.grantsSetId, grants.items || []);
-    } catch (err) {
-      state.grantsSetId = '';
-      toast(err.message, true);
-    }
-  }
 
   const rows = sets.length
     ? sets.map((s) => '<tr>' +
@@ -472,7 +461,7 @@ async function renderSyncSets() {
         '<td>' + s.files + ' / ' + fmtBytes(s.bytes) + '</td>' +
         '<td class="actions">' +
           '<button type="button" class="small" data-action="save-mode" data-id="' + esc(s.id) + '">保存模式</button>' +
-          '<button type="button" class="small" data-action="open-grants" data-id="' + esc(s.id) + '">授权</button>' +
+          '<button type="button" class="small" data-action="open-grants" data-id="' + esc(s.id) + '">设备授权</button>' +
           '<button type="button" class="small" data-action="browse-set" data-id="' + esc(s.id) + '">浏览</button>' +
         '</td>' +
       '</tr>').join('')
@@ -495,24 +484,82 @@ async function renderSyncSets() {
     '<div class="panel"><div class="panel-head"><h2>同步集（' + sets.length + '）</h2>' +
       '<button type="button" class="small" data-action="reload">刷新</button></div>' +
       '<table><thead><tr><th>ID</th><th>名称</th><th>Root</th><th>模式</th><th>文件 / 占用</th>' +
-      '<th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div>' +
-    grantsHTML;
+      '<th>操作</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
 }
 
-function grantsPanel(syncSetID, grants) {
-  const boxes = grants.length
-    ? grants.map((g) => '<label><input type="checkbox" value="' + esc(g.device_id) + '"' +
-        ' data-enabled="' + (g.enabled ? '1' : '0') + '"' +
-        (g.enabled ? ' checked' : '') + (g.revoked ? ' disabled' : '') + '>' +
-        esc(g.device_name) + (g.revoked ? ' <span class="badge bad">已吊销</span>' : '') +
-      '</label>').join('')
+function grantCountText(grants) {
+  const total = grants.filter((g) => !g.revoked).length;
+  const enabled = grants.filter((g) => g.enabled && !g.revoked).length;
+  return '已授权 ' + enabled + ' / ' + total + ' 台设备';
+}
+
+function grantsModalHTML(syncSetID, grants) {
+  const name = syncSetName(syncSetID);
+  const items = grants.length
+    ? grants.map((g) => {
+        const stateHTML = '<span class="grant-state">' +
+          (g.revoked ? '已吊销' : (g.enabled ? '已授权' : '未授权')) + '</span>';
+        return '<label class="grant-item" data-enabled="' + (g.enabled ? '1' : '0') + '"' +
+          (g.revoked ? ' data-revoked="1"' : '') + '>' +
+          '<input type="checkbox" value="' + esc(g.device_id) + '"' +
+            ' data-enabled="' + (g.enabled ? '1' : '0') + '"' +
+            (g.enabled ? ' checked' : '') + (g.revoked ? ' disabled' : '') + '>' +
+          '<span class="grant-name">' + esc(g.device_name) + '</span>' +
+          (g.revoked ? '<span class="badge bad">已吊销</span>' : '') +
+          stateHTML +
+        '</label>';
+      }).join('')
     : '<p class="empty">暂无设备，请先在“设备”页新增。</p>';
-  return '<div class="panel"><div class="panel-head"><h2>授权：' + esc(syncSetID) + '</h2>' +
-    '<button type="button" class="small" data-action="close-grants">收起</button></div>' +
-    '<form id="grants-form" data-set="' + esc(syncSetID) + '">' +
-      '<div class="grants-grid">' + boxes + '</div>' +
-      '<button type="submit" class="primary">保存授权</button>' +
-    '</form></div>';
+
+  return '<form id="grants-form" data-set="' + esc(syncSetID) + '">' +
+    '<div class="grant-context">' +
+      '<div class="grant-context-main">' +
+        '<span class="grant-context-label">正在为同步集授权设备</span>' +
+        '<span class="grant-context-set">' + esc(name) +
+          '<span class="badge mono">' + esc(syncSetID) + '</span></span>' +
+      '</div>' +
+      '<span id="grant-count" class="grant-count">' + grantCountText(grants) + '</span>' +
+    '</div>' +
+    '<p class="hint">勾选表示允许该设备同步此同步集；取消勾选后保存即撤销授权。</p>' +
+    '<div class="grants-grid">' + items + '</div>' +
+    '<p id="grants-error" class="error" hidden></p>' +
+    '<div class="grant-actions">' +
+      (grants.length ? '<button type="button" class="small" data-action="grant-all">全选</button>' +
+        '<button type="button" class="small" data-action="grant-none">全不选</button>' : '') +
+      '<span class="grow"></span>' +
+      '<button type="submit" class="primary"' + (grants.length ? '' : ' disabled') + '>保存授权</button>' +
+    '</div>' +
+  '</form>';
+}
+
+async function openGrantsModal(syncSetID) {
+  openModal('设备授权', '<p class="muted">加载中…</p>');
+  try {
+    await refreshGrantsBody(syncSetID);
+  } catch (err) {
+    el.modalBody.innerHTML = '<p class="error">' + esc(err.message) + '</p>';
+  }
+}
+
+async function refreshGrantsBody(syncSetID) {
+  const grants = await api('/admin/api/sync-sets/' + encodeURIComponent(syncSetID) + '/grants');
+  el.modalBody.innerHTML = grantsModalHTML(syncSetID, grants.items || []);
+}
+
+function setGrantRowState(box) {
+  const row = box.closest('.grant-item');
+  if (!row) return;
+  row.dataset.enabled = box.checked ? '1' : '0';
+  const label = row.querySelector('.grant-state');
+  if (label) label.textContent = box.checked ? '已授权' : '未授权';
+}
+
+function updateGrantCount(form) {
+  const counter = document.getElementById('grant-count');
+  if (!form || !counter) return;
+  const boxes = Array.from(form.querySelectorAll('input[type="checkbox"]:not(:disabled)'));
+  counter.textContent = '已授权 ' + boxes.filter((box) => box.checked).length +
+    ' / ' + boxes.length + ' 台设备';
 }
 
 async function renderTrash() {
@@ -847,11 +894,7 @@ el.content.addEventListener('click', async (ev) => {
       toast('模式已更新');
       await render();
     } else if (action === 'open-grants') {
-      state.grantsSetId = target.dataset.id;
-      await render();
-    } else if (action === 'close-grants') {
-      state.grantsSetId = '';
-      await render();
+      await openGrantsModal(target.dataset.id);
     } else if (action === 'browse-set') {
       state.files.syncSetId = target.dataset.id;
       state.files.path = '';
@@ -1014,26 +1057,6 @@ el.content.addEventListener('submit', async (ev) => {
           currentButton.textContent = '创建';
         }
       }
-    } else if (formID === 'grants-form') {
-      const syncSetID = form.dataset.set;
-      const grant = [];
-      const revoke = [];
-      form.querySelectorAll('input[type="checkbox"]').forEach((box) => {
-        if (box.disabled) return;
-        const was = box.dataset.enabled === '1';
-        if (box.checked && !was) grant.push(box.value);
-        if (!box.checked && was) revoke.push(box.value);
-      });
-      if (!grant.length && !revoke.length) {
-        toast('授权没有变化');
-        return;
-      }
-      await api('/admin/api/sync-sets/' + encodeURIComponent(syncSetID) + '/grants', {
-        method: 'POST',
-        body: { grant, revoke },
-      });
-      toast('授权已更新');
-      await render();
     }
   } catch (err) {
     toast(err.message, true);
@@ -1043,6 +1066,76 @@ el.content.addEventListener('submit', async (ev) => {
         box.textContent = err.message;
         box.hidden = false;
       }
+    }
+  }
+});
+
+el.modalBody.addEventListener('click', (ev) => {
+  const target = ev.target.closest('[data-action]');
+  if (!target) return;
+  const action = target.dataset.action;
+  if (action === 'grant-all' || action === 'grant-none') {
+    const form = document.getElementById('grants-form');
+    if (!form) return;
+    const check = action === 'grant-all';
+    form.querySelectorAll('input[type="checkbox"]:not(:disabled)').forEach((box) => {
+      box.checked = check;
+      setGrantRowState(box);
+    });
+    updateGrantCount(form);
+  }
+});
+
+el.modalBody.addEventListener('change', (ev) => {
+  const box = ev.target;
+  if (box.type !== 'checkbox' || !box.closest('#grants-form')) return;
+  setGrantRowState(box);
+  updateGrantCount(document.getElementById('grants-form'));
+});
+
+el.modalBody.addEventListener('submit', async (ev) => {
+  const form = ev.target;
+  if (form.getAttribute('id') !== 'grants-form') return;
+  ev.preventDefault();
+  const errorBox = document.getElementById('grants-error');
+  if (errorBox) {
+    errorBox.hidden = true;
+    errorBox.textContent = '';
+  }
+  const syncSetID = form.dataset.set;
+  const grant = [];
+  const revoke = [];
+  form.querySelectorAll('input[type="checkbox"]').forEach((box) => {
+    if (box.disabled) return;
+    const was = box.dataset.enabled === '1';
+    if (box.checked && !was) grant.push(box.value);
+    if (!box.checked && was) revoke.push(box.value);
+  });
+  if (!grant.length && !revoke.length) {
+    toast('授权没有变化');
+    return;
+  }
+  const button = form.querySelector('button[type="submit"]');
+  if (button) {
+    button.disabled = true;
+    button.textContent = '保存中…';
+  }
+  try {
+    await api('/admin/api/sync-sets/' + encodeURIComponent(syncSetID) + '/grants', {
+      method: 'POST',
+      body: { grant, revoke },
+    });
+    toast('授权已更新：' + syncSetName(syncSetID));
+    await refreshGrantsBody(syncSetID);
+  } catch (err) {
+    toast(err.message, true);
+    if (errorBox) {
+      errorBox.textContent = err.message;
+      errorBox.hidden = false;
+    }
+    if (button) {
+      button.disabled = false;
+      button.textContent = '保存授权';
     }
   }
 });
