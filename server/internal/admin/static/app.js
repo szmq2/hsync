@@ -554,28 +554,12 @@ async function renderTrash() {
       '<p class="hint">永久删除不可恢复，需要输入 DELETE 二次确认。</p></div>';
 }
 
-async function renderFiles() {
-  const sets = await loadSyncSets();
-  if (!state.files.syncSetId && sets.length) {
-    state.files.syncSetId = sets[0].id;
-  }
+function filesShellHTML(sets) {
   const setOptions = sets.map((s) =>
     '<option value="' + esc(s.id) + '"' + (s.id === state.files.syncSetId ? ' selected' : '') + '>' +
     esc(s.name) + '（' + esc(s.id) + '）</option>').join('');
-  const selected = sets.find((s) => s.id === state.files.syncSetId);
   const view = state.files.view === 'grid' ? 'grid' : 'list';
-  let body;
-  if (!selected) {
-    body = '<p class="empty">请先创建同步集</p>';
-  } else {
-    const data = await api('/admin/api/files?sync_set_id=' + encodeURIComponent(state.files.syncSetId) +
-      '&path=' + encodeURIComponent(state.files.path));
-    const currentPath = data.path || '';
-    body = view === 'grid'
-      ? filesGrid(state.files.syncSetId, currentPath, data.items || [])
-      : filesTable(state.files.syncSetId, currentPath, data.items || []);
-  }
-  el.content.innerHTML =
+  return (
     '<div class="panel">' +
       '<div class="panel-head"><h2>文件浏览</h2>' +
         '<div class="form-row">' +
@@ -590,10 +574,72 @@ async function renderFiles() {
       '</div>' +
       '<div class="form-row spaced"><div class="field grow"><label>同步集</label>' +
       '<select id="files-set-select">' + setOptions + '</select></div></div>' +
-      (selected ? '<p class="hint">浏览 ' + esc('data/files/' + (selected.root_path || '')) +
-        '，路径限制在同步集根目录内。点击文件名可在线预览。列表视图可删除（进入回收站，不受同步模式限制）。</p>' : '') +
-      '<div id="files-body">' + body + '</div>' +
-    '</div>';
+      '<p id="files-hint" class="hint" hidden></p>' +
+      '<div id="files-body"></div>' +
+    '</div>'
+  );
+}
+
+async function renderFiles() {
+  const sets = await loadSyncSets();
+  if (!state.files.syncSetId && sets.length) {
+    state.files.syncSetId = sets[0].id;
+  }
+  el.content.innerHTML = filesShellHTML(sets);
+  await refreshFilesBody();
+}
+
+// Re-fetch the current folder and repaint only #files-body (breadcrumb +
+// table/grid), leaving the panel shell (title, view toggle, sync-set selector)
+// intact so folder navigation does not flash the whole panel.
+async function refreshFilesBody() {
+  const body = document.getElementById('files-body');
+  if (!body) {
+    await renderFiles();
+    return;
+  }
+  // Show immediate feedback while the folder listing is being fetched.
+  const loadingPath = state.files.path || '';
+  body.innerHTML = fileCrumbs(loadingPath) +
+    '<p class="empty loading">加载中…</p>';
+  const sets = await loadSyncSets();
+  const selected = sets.find((s) => s.id === state.files.syncSetId);
+  const view = state.files.view === 'grid' ? 'grid' : 'list';
+
+  const listBtn = el.content.querySelector('[data-action="view-list"]');
+  const gridBtn = el.content.querySelector('[data-action="view-grid"]');
+  if (listBtn) listBtn.classList.toggle('active', view === 'list');
+  if (gridBtn) gridBtn.classList.toggle('active', view === 'grid');
+
+  const select = document.getElementById('files-set-select');
+  if (select && select.value !== state.files.syncSetId) {
+    select.value = state.files.syncSetId;
+  }
+  const hint = document.getElementById('files-hint');
+  if (hint) {
+    if (selected) {
+      hint.textContent = '浏览 data/files/' + (selected.root_path || '') +
+        '，路径限制在同步集根目录内。点击文件名可在线预览。列表视图可删除（进入回收站，不受同步模式限制）。';
+      hint.hidden = false;
+    } else {
+      hint.hidden = true;
+      hint.textContent = '';
+    }
+  }
+
+  if (!selected) {
+    body.innerHTML = '<p class="empty">请先创建同步集</p>';
+    return;
+  }
+  const data = await api('/admin/api/files?sync_set_id=' + encodeURIComponent(state.files.syncSetId) +
+    '&path=' + encodeURIComponent(state.files.path)).catch((err) => {
+      body.innerHTML = fileCrumbs(loadingPath) + '<p class="empty">加载失败，请重试</p>';
+      throw err;
+    });
+  const currentPath = data.path || '';
+  body.innerHTML = view === 'grid'
+    ? filesGrid(state.files.syncSetId, currentPath, data.items || [])
+    : filesTable(state.files.syncSetId, currentPath, data.items || []);
 }
 
 function fileCrumbs(currentPath) {
@@ -758,11 +804,15 @@ el.content.addEventListener('click', async (ev) => {
   const action = target.dataset.action;
   try {
     if (action === 'reload') {
-      await render();
+      if (state.tab === 'files' && document.getElementById('files-body')) {
+        await refreshFilesBody();
+      } else {
+        await render();
+      }
     } else if (action === 'view-list' || action === 'view-grid') {
       state.files.view = action === 'view-grid' ? 'grid' : 'list';
       saveFileView(state.files.view);
-      await render();
+      await refreshFilesBody();
     } else if (action === 'preview-file') {
       await openPreview(state.files.syncSetId, target.dataset.path || '');
     } else if (action === 'revoke-device') {
@@ -774,9 +824,18 @@ el.content.addEventListener('click', async (ev) => {
     } else if (action === 'delete-device') {
       const name = target.dataset.name || target.dataset.id;
       if (!window.confirm('确认永久删除设备“' + name + '”？其同步集授权与未完成上传将一并清除，此操作不可恢复。')) return;
-      await api('/admin/api/devices/' + encodeURIComponent(target.dataset.id), { method: 'DELETE' });
-      toast('设备已删除');
-      await render();
+      target.disabled = true;
+      target.textContent = '删除中…';
+      try {
+        await api('/admin/api/devices/' + encodeURIComponent(target.dataset.id), { method: 'DELETE' });
+        toast('设备已删除');
+        await render();
+      } finally {
+        if (target.isConnected) {
+          target.disabled = false;
+          target.textContent = '删除';
+        }
+      }
     } else if (action === 'save-mode') {
       const id = target.dataset.id;
       const select = el.content.querySelector('select[data-role="mode"][data-id="' + id + '"]');
@@ -821,7 +880,7 @@ el.content.addEventListener('click', async (ev) => {
       await render();
     } else if (action === 'file-open') {
       state.files.path = target.dataset.path || '';
-      await render();
+      await refreshFilesBody();
     } else if (action === 'file-delete') {
       const filePath = target.dataset.path || '';
       const isDir = target.dataset.kind === 'dir';
@@ -836,12 +895,12 @@ el.content.addEventListener('click', async (ev) => {
       await api('/admin/api/files?sync_set_id=' + encodeURIComponent(state.files.syncSetId) +
         '&path=' + encodeURIComponent(filePath) + '&recursive=true&confirm=true', { method: 'DELETE' });
       toast('已删除，可在回收站恢复');
-      await render();
+      await refreshFilesBody();
     } else if (action === 'file-up') {
       const parts = (state.files.path || '').split('/').filter(Boolean);
       parts.pop();
       state.files.path = parts.join('/');
-      await render();
+      await refreshFilesBody();
     } else if (action === 'copy-token') {
       const input = document.getElementById('token-value');
       if (input) {
@@ -872,7 +931,7 @@ el.content.addEventListener('change', async (ev) => {
     state.files.syncSetId = target.value;
     state.files.path = '';
     try {
-      await render();
+      await refreshFilesBody();
     } catch (err) {
       toast(err.message, true);
     }

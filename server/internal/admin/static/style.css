@@ -186,6 +186,23 @@ td.actions { white-space: nowrap; }
 td.actions button { margin-right: 6px; }
 .empty { color: var(--muted); padding: 18px 0; text-align: center; }
 
+.empty.loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+.empty.loading::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  border: 2px solid var(--muted);
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: spin .7s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+
 .badge {
   display: inline-block;
   padding: 2px 8px;
