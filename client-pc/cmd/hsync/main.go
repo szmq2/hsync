@@ -30,20 +30,25 @@ func main() {
 	}
 	switch os.Args[1] {
 	case "sync":
+		attachParentConsole()
 		runSync(os.Args[2:])
 	case "status":
+		attachParentConsole()
 		runStatus(os.Args[2:])
 	case "autostart":
+		attachParentConsole()
 		runAutostart(os.Args[2:])
 	case "gui":
 		runGUI(os.Args[2:])
 	case "version", "--version", "-version":
+		attachParentConsole()
 		fmt.Println(version)
 	default:
 		if strings.HasPrefix(os.Args[1], "-") {
 			runGUI(os.Args[1:])
 			return
 		}
+		attachParentConsole()
 		usage()
 		os.Exit(2)
 	}
