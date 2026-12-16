@@ -245,12 +245,10 @@ class ApiClient(
         execute(newRequest("DELETE", "/api/v1/trash/${encode(trashId)}", null))
     }
 
-    fun wsUrl(): String {        val ws = baseUrl.replaceFirst("https://", "wss://").replaceFirst("http://", "ws://")
-        return ws + "/api/v1/ws"
-    }
-
     fun wsRequest(): Request {
-        val url = wsUrl().toHttpUrl()
+        // OkHttp 的 HttpUrl 只接受 http/https scheme；newWebSocket 会自动将 https 升级为 wss，
+        // 这里不能传 wss://，否则 HttpUrl 解析抛 IllegalArgumentException 导致协程崩溃。
+        val url = (baseUrl.trimEnd('/') + "/api/v1/ws").toHttpUrl()
         val builder = Request.Builder().url(url).get()
         val creds = credentials() ?: throw TransportException("设备尚未登记")
         Signer.signHeaders("GET", url.encodedPath, creds.deviceId, creds.key)
