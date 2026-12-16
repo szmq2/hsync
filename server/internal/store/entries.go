@@ -183,6 +183,75 @@ func (s *Store) DeleteEntries(ctx context.Context, deviceID string, ss *SyncSet,
 		seq, err := s.maxSeq(ctx)
 		return result, seq, err
 	}
+	return s.applyDeletes(ctx, ss, fileMap, dirMap, deviceID)
+}
+
+// AdminDeletePaths soft-deletes entries by path, ignoring the sync set's mode.
+// The admin console uses it so operators can remove content from upload-only
+// sync sets without switching modes. Directory paths are deleted recursively.
+func (s *Store) AdminDeletePaths(ctx context.Context, syncSetID string, paths []string, recursive bool) (*DeleteResult, int64, error) {
+	ss, err := s.GetSyncSet(ctx, syncSetID)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(paths) == 0 {
+		return nil, 0, apierr.BadRequest("path 不能为空")
+	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+
+	all, err := s.ListLiveEntries(ctx, ss.ID)
+	if err != nil {
+		return nil, 0, err
+	}
+	live := make(map[string]*FileEntry, len(all))
+	for i := range all {
+		live[all[i].Path] = &all[i]
+	}
+
+	fileMap := map[string]*FileEntry{}
+	dirMap := map[string]*FileEntry{}
+	for _, raw := range paths {
+		p := strings.Trim(raw, "/")
+		if err := ValidatePath(p); err != nil {
+			return nil, 0, err
+		}
+		entry, ok := live[p]
+		if !ok {
+			return nil, 0, apierr.NotFound("路径不存在：" + p)
+		}
+		if entry.Kind != "dir" {
+			fileMap[p] = entry
+			continue
+		}
+		if !recursive {
+			return nil, 0, apierr.BadRequest("删除目录需要 recursive=true")
+		}
+		dirMap[p] = entry
+		prefix := p + "/"
+		for path, child := range live {
+			if !strings.HasPrefix(path, prefix) {
+				continue
+			}
+			if child.Kind == "dir" {
+				dirMap[path] = child
+			} else {
+				fileMap[path] = child
+			}
+		}
+	}
+	if len(fileMap) == 0 && len(dirMap) == 0 {
+		seq, err := s.maxSeq(ctx)
+		return &DeleteResult{}, seq, err
+	}
+	// deviceID 为空表示管理端操作，changes.device_id 与 trash.device_id 记为 NULL。
+	return s.applyDeletes(ctx, ss, fileMap, dirMap, "")
+}
+
+// applyDeletes marks entries deleted in one transaction. The caller must hold
+// writeMu and is responsible for mode/permission checks.
+func (s *Store) applyDeletes(ctx context.Context, ss *SyncSet, fileMap, dirMap map[string]*FileEntry, deviceID string) (*DeleteResult, int64, error) {
+	result := &DeleteResult{}
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -200,6 +269,11 @@ func (s *Store) DeleteEntries(ctx context.Context, deviceID string, ss *SyncSet,
 	}()
 
 	now := nowMs()
+	// 管理端删除没有关联设备：device_id 必须为 NULL（空串会违反外键）。
+	var deviceRef *string
+	if deviceID != "" {
+		deviceRef = &deviceID
+	}
 	var maxChangeSeq int64
 	filePaths := make([]string, 0, len(fileMap))
 	for path := range fileMap {
@@ -222,11 +296,10 @@ func (s *Store) DeleteEntries(ctx context.Context, deviceID string, ss *SyncSet,
 			newVersion, now, entry.FileID); err != nil {
 			return nil, 0, err
 		}
-		device := deviceID
 		seq, err := insertChangeTx(ctx, tx, Change{
 			SyncSetID: ss.ID, FileID: entry.FileID, Op: "delete", Path: entry.Path, Kind: entry.Kind,
 			Size: entry.Size, ContentHash: entry.ContentHash, Version: newVersion, Mtime: entry.Mtime,
-			DeviceID: &device, CreatedAt: now,
+			DeviceID: deviceRef, CreatedAt: now,
 		})
 		if err != nil {
 			return nil, 0, err
@@ -257,10 +330,9 @@ func (s *Store) DeleteEntries(ctx context.Context, deviceID string, ss *SyncSet,
 			newVersion, now, entry.FileID); err != nil {
 			return nil, 0, err
 		}
-		device := deviceID
 		seq, err := insertChangeTx(ctx, tx, Change{
 			SyncSetID: ss.ID, FileID: entry.FileID, Op: "delete", Path: entry.Path, Kind: "dir",
-			Version: newVersion, Mtime: entry.Mtime, DeviceID: &device, CreatedAt: now,
+			Version: newVersion, Mtime: entry.Mtime, DeviceID: deviceRef, CreatedAt: now,
 		})
 		if err != nil {
 			return nil, 0, err

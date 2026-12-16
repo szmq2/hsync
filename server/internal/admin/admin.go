@@ -109,6 +109,7 @@ func (h *Handler) routes() http.Handler {
 	mux.Handle("POST /admin/api/trash/{trash_id}/restore", h.require(http.HandlerFunc(h.restoreTrash)))
 	mux.Handle("DELETE /admin/api/trash/{trash_id}", h.require(http.HandlerFunc(h.purgeTrash)))
 	mux.Handle("GET /admin/api/files", h.require(http.HandlerFunc(h.listFiles)))
+	mux.Handle("DELETE /admin/api/files", h.require(http.HandlerFunc(h.deleteFile)))
 	mux.Handle("GET /admin/api/files/preview", h.require(http.HandlerFunc(h.previewFile)))
 	mux.Handle("GET /admin/api/files/thumb", h.require(http.HandlerFunc(h.thumbFile)))
 	mux.Handle("GET /admin/api/files/download", h.require(http.HandlerFunc(h.downloadFile)))

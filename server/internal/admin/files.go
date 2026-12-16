@@ -137,6 +137,40 @@ func fsError(err error) error {
 	return err
 }
 
+// deleteFile soft-deletes one path (recursively for directories) regardless of
+// the sync set's mode, so upload-only sets can still be cleaned up by an
+// operator. Content goes to the server trash and can be restored.
+func (h *Handler) deleteFile(w http.ResponseWriter, r *http.Request) {
+	if !isConfirmed(r) {
+		writeError(w, apierr.BadRequest("删除需要确认（confirm=true）"))
+		return
+	}
+	syncSetID := r.URL.Query().Get("sync_set_id")
+	rel, err := cleanRelPath(r.URL.Query().Get("path"))
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	if rel == "" {
+		writeError(w, apierr.BadRequest("缺少 path"))
+		return
+	}
+	recursive := r.URL.Query().Get("recursive") != "false"
+	result, seq, delErr := h.store.AdminDeletePaths(r.Context(), syncSetID, []string{rel}, recursive)
+	if delErr != nil {
+		writeError(w, delErr)
+		return
+	}
+	if h.opts.Notify != nil && seq > 0 && result.DeletedFiles+result.DeletedDirs > 0 {
+		h.opts.Notify(syncSetID, seq)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted_files": result.DeletedFiles,
+		"deleted_dirs":  result.DeletedDirs,
+		"last_seq":      seq,
+	})
+}
+
 func (h *Handler) listFiles(w http.ResponseWriter, r *http.Request) {
 	_, root, err := h.syncSetFileRoot(r.Context(), r.URL.Query().Get("sync_set_id"))
 	if err != nil {

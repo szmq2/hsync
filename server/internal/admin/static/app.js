@@ -590,8 +590,8 @@ async function renderFiles() {
       '</div>' +
       '<div class="form-row spaced"><div class="field grow"><label>同步集</label>' +
       '<select id="files-set-select">' + setOptions + '</select></div></div>' +
-      (selected ? '<p class="hint">只读浏览：' + esc('data/files/' + (selected.root_path || '')) +
-        '，路径限制在同步集根目录内。点击文件名可在线预览。</p>' : '') +
+      (selected ? '<p class="hint">浏览 ' + esc('data/files/' + (selected.root_path || '')) +
+        '，路径限制在同步集根目录内。点击文件名可在线预览。列表视图可删除（进入回收站，不受同步模式限制）。</p>' : '') +
       '<div id="files-body">' + body + '</div>' +
     '</div>';
 }
@@ -630,6 +630,8 @@ function filesTable(syncSetID, currentPath, items) {
       nameCell = esc(item.name);
       actionCell = '<a class="link" href="' + esc(downloadUrl(syncSetID, item.path)) + '">下载</a>';
     }
+    actionCell += ' <button type="button" class="small" data-action="file-delete" data-path="' +
+      esc(item.path) + '" data-kind="' + esc(item.kind) + '">删除</button>';
     rows.push('<tr><td>' + nameCell + '</td>' +
       '<td>' + (item.kind === 'dir' ? '目录' : fmtBytes(item.size)) + '</td>' +
       '<td>' + esc(fmtTime(item.mod_time)) + '</td>' +
@@ -819,6 +821,21 @@ el.content.addEventListener('click', async (ev) => {
       await render();
     } else if (action === 'file-open') {
       state.files.path = target.dataset.path || '';
+      await render();
+    } else if (action === 'file-delete') {
+      const filePath = target.dataset.path || '';
+      const isDir = target.dataset.kind === 'dir';
+      const tip = isDir
+        ? '确认删除目录及其全部内容？删除后进入回收站，可恢复。'
+        : '确认删除文件？删除后进入回收站，可恢复。';
+      const answer = window.prompt(tip + '\n' + filePath + '\n请输入 DELETE 确认：', '');
+      if (answer !== 'DELETE') {
+        if (answer !== null) toast('未删除：确认文本不匹配', true);
+        return;
+      }
+      await api('/admin/api/files?sync_set_id=' + encodeURIComponent(state.files.syncSetId) +
+        '&path=' + encodeURIComponent(filePath) + '&recursive=true&confirm=true', { method: 'DELETE' });
+      toast('已删除，可在回收站恢复');
       await render();
     } else if (action === 'file-up') {
       const parts = (state.files.path || '').split('/').filter(Boolean);

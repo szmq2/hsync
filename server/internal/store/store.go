@@ -291,6 +291,14 @@ func nullString(p *string) any {
 	return *p
 }
 
+// deviceIDOrNil 把空设备 ID 转为 NULL（管理端操作不归属任何设备）。
+func deviceIDOrNil(id string) any {
+	if id == "" {
+		return nil
+	}
+	return id
+}
+
 func stringPtr(v sql.NullString) *string {
 	if !v.Valid {
 		return nil

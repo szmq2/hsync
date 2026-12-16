@@ -66,7 +66,7 @@ func (s *Store) moveFileToTrashTx(ctx context.Context, tx *sql.Tx, ss *SyncSet, 
 		   reason, device_id, storage_path, created_at, expires_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		trashID, ss.ID, entry.FileID, entry.Path, entry.Version, entry.Size,
-		nullString(entry.ContentHash), reason, deviceID, storage, now, s.trashExpiry(now)); err != nil {
+		nullString(entry.ContentHash), reason, deviceIDOrNil(deviceID), storage, now, s.trashExpiry(now)); err != nil {
 		_ = os.Rename(abs, src)
 		_ = os.Remove(abs)
 		_ = os.Remove(dirAbs)
